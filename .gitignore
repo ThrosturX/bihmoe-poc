@@ -13,3 +13,9 @@ runs/*
 # Optional local caches
 data/cache/
 data/generated/
+
+# Build artifacts
+*.egg-info/
+
+# Local helper scripts (keep local unless you intentionally commit)
+run.bash

@@ -22,7 +22,6 @@ def amp_setup(device: torch.device, mode: str):
     mode = str(mode).lower()
     if device.type != "cuda":
         return (False, None, None)
-
     if mode == "bf16":
         try:
             if hasattr(torch.cuda, "is_bf16_supported") and not torch.cuda.is_bf16_supported():
@@ -30,14 +29,10 @@ def amp_setup(device: torch.device, mode: str):
                 mode = "fp16"
         except Exception:
             mode = "fp16"
-
     if mode == "fp16":
-        scaler = torch.cuda.amp.GradScaler(enabled=True)
-        return (True, torch.float16, scaler)
-
+        return (True, torch.float16, torch.cuda.amp.GradScaler(enabled=True))
     if mode == "bf16":
         return (True, torch.bfloat16, torch.cuda.amp.GradScaler(enabled=False))
-
     return (False, None, None)
 
 def compute_match_dense(struct_cfg: Dict, round_multiple: int = 256) -> Tuple[int,int]:
@@ -46,11 +41,9 @@ def compute_match_dense(struct_cfg: Dict, round_multiple: int = 256) -> Tuple[in
     dff_dense = int(struct_cfg["dff_dense"])
     dff_expert = int(struct_cfg["dff_expert"])
     topk = int(struct_cfg["topk"])
-
     dense_layers = Ls + 2 * Lh
     moe_per_hemi = Lh // 2
     dense_per_hemi = Lh - moe_per_hemi
-
     ffn_units = (Ls * dff_dense) + (2 * dense_per_hemi * dff_dense) + (2 * moe_per_hemi * topk * dff_expert)
     dense_dff = ffn_units / dense_layers
     dense_dff_round = max(round_multiple, int(round_multiple * round(dense_dff / round_multiple)))
@@ -104,7 +97,6 @@ def eval_split(model_s, model_d, device, use_amp: bool, amp_dtype, split_name: s
             logits_s, aux = model_s(inp, return_aux=True)
             logits_d = model_d(inp)
 
-        # sum losses for proper averaging
         loss_s = F.cross_entropy(logits_s.float(), tgt, reduction="sum")
         loss_d = F.cross_entropy(logits_d.float(), tgt, reduction="sum")
 
@@ -166,8 +158,6 @@ def build_eval_sets(cfg: Dict, seed: int) -> Dict[str, List[Dict]]:
     return {
         "iid": mk(n_iid, int(scfg["train_pairs_min"]), int(scfg["train_pairs_max"]), fmt="train", gap_max=0),
         "ood": mk(n_ood, int(scfg["ood_pairs_min"]), int(scfg["ood_pairs_max"]), fmt="train", gap_max=0),
-
-        # OOD length+noise (forces longer contexts)
         "ood_long": mk(
             n_long,
             int(scfg.get("long_pairs_min", scfg["ood_pairs_min"])),
@@ -175,8 +165,6 @@ def build_eval_sets(cfg: Dict, seed: int) -> Dict[str, List[Dict]]:
             fmt="perturb_gap",
             gap_max=int(scfg.get("long_gap_max", max(12, int(scfg.get("pert_gap_max", 6))*2))),
         ),
-
-        # Structure-break: braid (keys block then values block)
         "braid": mk(
             n_braid,
             int(scfg["train_pairs_min"]),
@@ -184,8 +172,6 @@ def build_eval_sets(cfg: Dict, seed: int) -> Dict[str, List[Dict]]:
             fmt="braid",
             gap_max=int(scfg.get("braid_gap_max", 0)),
         ),
-
-        # Existing perturb (adjacent binding but with gaps)
         "pert": mk(
             n_pert,
             int(scfg["train_pairs_min"]),
@@ -248,13 +234,11 @@ def main():
     with open(os.path.join(out_dir, "config.yaml"), "w", encoding="utf-8") as f:
         yaml.safe_dump(cfg, f, sort_keys=False)
 
-    # Eval sets (fixed)
     eval_sets = build_eval_sets(cfg, seed=seed + 999)
     with open(os.path.join(out_dir, "eval_sets.json"), "w", encoding="utf-8") as f:
         json.dump(eval_sets, f)
     dump_english_examples(out_dir, eval_sets, n=8)
 
-    # Dense compute-match
     if bool(cfg["dense"].get("auto_from_struct", True)):
         dense_layers, dense_dff = compute_match_dense(cfg["structured"], int(cfg["dense"].get("round_multiple",256)))
     else:
@@ -264,12 +248,16 @@ def main():
     d_model = int(cfg["model_common"]["d_model"])
     n_heads = int(cfg["model_common"]["n_heads"])
 
-    # Keep weights fp32; AMP handles compute dtype
-    model_d = DenseModel(vocab, d_model, n_heads, dense_layers, dense_dff, dropout=0.0, head_mode="cls", pool="mean").to(device)
+    # Dense uses last non-pad pooling by default for query-aware readout
+    model_d = DenseModel(
+        vocab_size=vocab, d_model=d_model, n_heads=n_heads,
+        n_layers=dense_layers, d_ff=dense_dff,
+        dropout=0.0, head_mode="cls", pool=str(cfg.get("dense", {}).get("pool", "last")),
+        pad_id=0
+    ).to(device)
+
     model_s = StructuredBiHMoE(
-        vocab_size=vocab,
-        d_model=d_model,
-        n_heads=n_heads,
+        vocab_size=vocab, d_model=d_model, n_heads=n_heads,
         n_layers_stem=int(cfg["structured"]["stem_layers"]),
         n_layers_hemi=int(cfg["structured"]["hemi_layers"]),
         d_ff_dense=int(cfg["structured"]["dff_dense"]),
@@ -279,12 +267,13 @@ def main():
         workspace_tokens=int(cfg["structured"]["workspace"]),
         reconcile_every=int(cfg["structured"]["reconcile_every"]),
         dropout=0.0,
+        pad_id=0,
+        fuse="mean",
     ).to(device)
 
     opt_d = torch.optim.AdamW(model_d.parameters(), lr=float(cfg["train"]["lr"]))
     opt_s = torch.optim.AdamW(model_s.parameters(), lr=float(cfg["train"]["lr"]))
 
-    # Token pools
     tcfg = cfg["task"]
     key_ids = list(range(int(tcfg["key_start"]), int(tcfg["key_start"]) + int(tcfg["key_count"])))
     val_ids = list(range(int(tcfg["val_start"]), int(tcfg["val_start"]) + int(tcfg["val_count"])))
@@ -312,7 +301,6 @@ def main():
     for step in range(1, steps + 1):
         rng = random.Random((seed * 1_000_000) + step)
 
-        # Build batch (train format only)
         recs, tgts = [], []
         for _ in range(batch):
             npairs = rng.randint(train_min, train_max)
@@ -324,7 +312,7 @@ def main():
         inp = collate(recs, pad_id=0, max_len=max_len).to(device)
         tgt = torch.tensor(tgts, device=device, dtype=torch.long)
 
-        # --- Structured step ---
+        # Structured step
         opt_s.zero_grad(set_to_none=True)
         with autocast_ctx:
             logits_s = model_s(inp)
@@ -344,7 +332,7 @@ def main():
             torch.nn.utils.clip_grad_norm_(model_s.parameters(), grad_clip)
             opt_s.step()
 
-        # --- Dense step ---
+        # Dense step
         opt_d.zero_grad(set_to_none=True)
         with autocast_ctx:
             logits_d = model_d(inp)
@@ -365,7 +353,6 @@ def main():
             torch.nn.utils.clip_grad_norm_(model_d.parameters(), grad_clip)
             opt_d.step()
 
-        # Eval + log
         if step % eval_every == 0 or step == 1:
             model_s.eval()
             model_d.eval()
@@ -373,7 +360,6 @@ def main():
                 torch.cuda.reset_peak_memory_stats()
 
             metrics = {"step": step, "loss_s_train": float(loss_s.item()), "loss_d_train": float(loss_d.item())}
-
             for split in ["iid","ood","ood_long","braid","pert"]:
                 metrics.update(eval_split(model_s, model_d, device, use_amp, amp_dtype, split, eval_sets[split], cfg))
 
@@ -387,7 +373,6 @@ def main():
                 f.write(json.dumps(metrics) + "\n")
 
             print(json.dumps(metrics))
-
             model_s.train()
             model_d.train()
 

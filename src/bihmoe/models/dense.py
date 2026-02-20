@@ -7,7 +7,12 @@ class DenseModel(nn.Module):
     """
     Dense baseline with two head modes:
       - head_mode="lm": returns (B,T,V)
-      - head_mode="cls": returns (B,V) via pooling over sequence
+      - head_mode="cls": returns (B,V) via pooling
+
+    pool options:
+      - "mean": mean over sequence
+      - "first": first token
+      - "last": last non-pad token (query-aware when query appended at end)
     """
     def __init__(
         self,
@@ -18,13 +23,15 @@ class DenseModel(nn.Module):
         d_ff: int,
         dropout: float = 0.0,
         head_mode: str = "cls",
-        pool: str = "mean",  # "mean" or "first"
+        pool: str = "mean",
+        pad_id: int = 0,
     ):
         super().__init__()
         assert head_mode in ("lm", "cls")
-        assert pool in ("mean", "first")
+        assert pool in ("mean", "first", "last")
         self.head_mode = head_mode
         self.pool = pool
+        self.pad_id = int(pad_id)
 
         self.tok = nn.Embedding(vocab_size, d_model)
         self.blocks = nn.ModuleList([
@@ -46,6 +53,14 @@ class DenseModel(nn.Module):
         # CLS mode
         if self.pool == "first":
             h = x[:, 0, :]       # (B,D)
-        else:
+        elif self.pool == "mean":
             h = x.mean(dim=1)    # (B,D)
+        else:
+            # last non-pad token per batch element
+            # lengths: count of non-pad tokens; clamp to at least 1
+            nonpad = (input_ids != self.pad_id).to(torch.long)
+            lengths = nonpad.sum(dim=1).clamp_min(1) - 1  # (B,)
+            idx = lengths.view(-1, 1, 1).expand(-1, 1, x.size(-1))  # (B,1,D)
+            h = x.gather(dim=1, index=idx).squeeze(1)  # (B,D)
+
         return self.head(h)      # (B,V)

@@ -49,3 +49,4 @@ structured:
 dense:
   auto_from_struct: true
   round_multiple: 256
+  pool: last
