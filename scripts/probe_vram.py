@@ -29,6 +29,7 @@ def main():
     # Dense baseline
     ap.add_argument("--dense_layers", type=int, default=6)
     ap.add_argument("--dense_dff", type=int, default=1536)
+    ap.add_argument("--dense_pool", type=str, default="mean", choices=["mean","first"])
 
     # Structured
     ap.add_argument("--stem_layers", type=int, default=1)
@@ -63,7 +64,6 @@ def main():
         print("gpu:", torch.cuda.get_device_name(0))
     print("dtype:", dt)
 
-    # Build models
     dense = DenseModel(
         vocab_size=args.vocab,
         d_model=args.d_model,
@@ -71,7 +71,9 @@ def main():
         n_layers=args.dense_layers,
         d_ff=args.dense_dff,
         dropout=0.0,
-    ).to(device)
+        head_mode="cls",
+        pool=args.dense_pool,
+    ).to(device).to(dtype=dt)
 
     struct = StructuredBiHMoE(
         vocab_size=args.vocab,
@@ -79,55 +81,43 @@ def main():
         n_heads=args.heads,
         n_layers_stem=args.stem_layers,
         n_layers_hemi=args.hemi_layers,
-        d_ff_dense=args.dense_dff,
+        d_ff_dense=args.dense_dff,     # NOTE: for probe we reuse dense_dff here; compute_match will override later
         d_ff_expert=args.expert_dff,
         n_experts=args.experts,
         top_k=args.topk,
         workspace_tokens=args.workspace,
         reconcile_every=args.reconcile_every,
         dropout=0.0,
-    ).to(device)
-
-    # Mixed precision parameters (keeps optimizer states fp32 unless using specialized optimizer)
-    dense = dense.to(dtype=dt)
-    struct = struct.to(dtype=dt)
+    ).to(device).to(dtype=dt)
 
     print("params_dense:", count_params(dense))
     print("params_struct:", count_params(struct))
 
-    # Optimizers
     opt_d = torch.optim.AdamW(dense.parameters(), lr=1e-4)
     opt_s = torch.optim.AdamW(struct.parameters(), lr=1e-4)
 
     cuda_mem("after_init")
 
-    # Dummy data
     inp = torch.randint(0, args.vocab, (args.batch, args.seq), device=device)
-    tgt_tok = torch.randint(0, args.vocab, (args.batch, args.seq), device=device)
     tgt_cls = torch.randint(0, args.vocab, (args.batch,), device=device)
 
-    # One-step probe (sequential, same batch stream)
     for step in range(args.steps):
         t0 = time.time()
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
 
-        # --- Structured step (classification head) ---
         opt_s.zero_grad(set_to_none=True)
-        logits_s = struct(inp)                     # (B,V)
+        logits_s = struct(inp)  # (B,V)
         loss_s = F.cross_entropy(logits_s.float(), tgt_cls)
         loss_s.backward()
         opt_s.step()
-
         cuda_mem(f"after_struct_step{step}")
 
-        # --- Dense step (token head) ---
         opt_d.zero_grad(set_to_none=True)
-        logits_d = dense(inp)                      # (B,T,V)
-        loss_d = F.cross_entropy(logits_d.view(-1, args.vocab).float(), tgt_tok.view(-1))
+        logits_d = dense(inp)   # (B,V)
+        loss_d = F.cross_entropy(logits_d.float(), tgt_cls)
         loss_d.backward()
         opt_d.step()
-
         cuda_mem(f"after_dense_step{step}")
 
         t1 = time.time()
