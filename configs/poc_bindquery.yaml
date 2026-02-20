@@ -2,7 +2,6 @@ run:
   tag: bindquery_poc
   out_root: /store/speedy/dualbrain/out/bihmoe-poc
   seed: 123
-
 task:
   name: bind_query
   vocab_size: 2048
@@ -11,29 +10,26 @@ task:
   key_count: 64
   val_start: 256
   val_count: 128
-
 train:
   steps: 20000
   batch_size: 64
   seq_max_len: 256
-  lr: 1.0e-4
+  lr: 0.0001
   eval_every: 1000
   eval_size_iid: 1024
   eval_size_ood: 1024
   eval_size_pert: 1024
-
+  grad_clip: 1.0
 splits:
   train_pairs_min: 2
   train_pairs_max: 6
   ood_pairs_min: 7
   ood_pairs_max: 12
   pert_gap_max: 6
-
 model_common:
   d_model: 384
   n_heads: 6
   dtype: fp16
-
 structured:
   stem_layers: 1
   hemi_layers: 4
@@ -42,13 +38,7 @@ structured:
   dff_expert: 1024
   workspace: 4
   reconcile_every: 2
-  # dff_dense is only used inside structured for its dense FFN layers:
   dff_dense: 1536
-
 dense:
-  # Compute-matched D_a derived from structured:
   auto_from_struct: true
   round_multiple: 256
-  # If auto=false, you must set:
-  # layers: 9
-  # dff: 1280

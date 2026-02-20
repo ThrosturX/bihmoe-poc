@@ -1,8 +1,6 @@
 from __future__ import annotations
 import os, json, time
-import math
 import random
-from dataclasses import dataclass
 from typing import Dict, List, Tuple
 
 import yaml
@@ -20,12 +18,32 @@ from bihmoe.utils.metrics import accuracy
 def now_run_id(tag: str) -> str:
     return time.strftime("%Y%m%d-%H%M%S") + f"_{tag}"
 
-def pick_dtype(s: str):
-    if s == "fp16":
-        return torch.float16
-    if s == "bf16":
-        return torch.bfloat16
-    return torch.float32
+def amp_setup(device: torch.device, mode: str):
+    """
+    mode: "fp32" | "fp16" | "bf16"
+    Returns: (use_amp, amp_dtype, scaler_or_none)
+    """
+    mode = str(mode).lower()
+    if device.type != "cuda":
+        return (False, None, None)
+
+    if mode == "bf16":
+        # some consumer cards may not truly support bf16; pytorch provides a helper
+        try:
+            if hasattr(torch.cuda, "is_bf16_supported") and not torch.cuda.is_bf16_supported():
+                print("WARN: bf16 not supported on this CUDA device; falling back to fp16 AMP")
+                mode = "fp16"
+        except Exception:
+            mode = "fp16"
+
+    if mode == "fp16":
+        scaler = torch.cuda.amp.GradScaler(enabled=True)
+        return (True, torch.float16, scaler)
+
+    if mode == "bf16":
+        return (True, torch.bfloat16, torch.cuda.amp.GradScaler(enabled=False))
+
+    return (False, None, None)
 
 def compute_match_dense(struct_cfg: Dict, round_multiple: int = 256) -> Tuple[int,int]:
     Ls = int(struct_cfg["stem_layers"])
@@ -52,26 +70,35 @@ def collate(batch_ids: List[List[int]], pad_id: int, max_len: int) -> torch.Tens
         out[i, :len(ids)] = torch.tensor(ids, dtype=torch.long)
     return out
 
+def encode_obj(r: Dict, vocab: int, noise_vocab: int, max_len: int):
+    from bihmoe.tasks.bind_query import BindQueryRecord
+    rec = BindQueryRecord(
+        pairs=[tuple(p) for p in r["pairs"]],
+        query_k=int(r["query_k"]),
+        fmt=str(r.get("fmt","train")),
+        gap_max=int(r.get("gap_max",0)),
+    )
+    return encode(rec, vocab, noise_vocab=noise_vocab, max_len=max_len)
+
 @torch.no_grad()
-def eval_split(model_s, model_d, device, dt, split_name: str, records: List[Dict], cfg: Dict) -> Dict:
+def eval_split(model_s, model_d, device, use_amp: bool, amp_dtype, split_name: str, records: List[Dict], cfg: Dict) -> Dict:
     vocab = int(cfg["task"]["vocab_size"])
     max_len = int(cfg["train"]["seq_max_len"])
     noise_vocab = int(cfg["task"]["noise_vocab"])
 
-    y_gold = []
-    y_pred_s = []
-    y_pred_d = []
-    losses_s = []
-    losses_d = []
-    disag = []
-    incorrect = []
+    y_gold, y_pred_s, y_pred_d = [], [], []
+    losses_s, losses_d = [], []
+    disag, incorrect = [], []
+
+    autocast_ctx = torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=(use_amp and device.type=="cuda"))
 
     for r in records:
         ids, tgt = encode_obj(r, vocab, noise_vocab, max_len)
         inp = collate([ids], pad_id=0, max_len=max_len).to(device)
 
-        logits_s, aux = model_s(inp, return_aux=True)
-        logits_d = model_d(inp)
+        with autocast_ctx:
+            logits_s, aux = model_s(inp, return_aux=True)
+            logits_d = model_d(inp)
 
         loss_s = F.cross_entropy(logits_s.float(), torch.tensor([tgt], device=device))
         loss_d = F.cross_entropy(logits_d.float(), torch.tensor([tgt], device=device))
@@ -85,7 +112,7 @@ def eval_split(model_s, model_d, device, dt, split_name: str, records: List[Dict
         losses_s.append(float(loss_s.item()))
         losses_d.append(float(loss_d.item()))
 
-        dk = float(aux["sym_kl"].item())
+        dk = float(aux["sym_kl"].float().item())
         disag.append(dk)
         err = 1 if ps != tgt else 0
         incorrect.append(err)
@@ -97,7 +124,7 @@ def eval_split(model_s, model_d, device, dt, split_name: str, records: List[Dict
     disag_np = np.array(disag, dtype=np.float64)
     incorrect_np = np.array(incorrect, dtype=np.int64)
 
-    out = {
+    return {
         f"{split_name}/loss_s": float(np.mean(losses_s)),
         f"{split_name}/loss_d": float(np.mean(losses_d)),
         f"{split_name}/acc_s": acc_s,
@@ -106,18 +133,6 @@ def eval_split(model_s, model_d, device, dt, split_name: str, records: List[Dict
         f"{split_name}/disagree_correct_mean": float(disag_np[incorrect_np==0].mean()) if (incorrect_np==0).any() else float("nan"),
         f"{split_name}/disagree_incorrect_mean": float(disag_np[incorrect_np==1].mean()) if (incorrect_np==1).any() else float("nan"),
     }
-    return out
-
-def encode_obj(r: Dict, vocab: int, noise_vocab: int, max_len: int):
-    # r is json dict representing BindQueryRecord
-    from bihmoe.tasks.bind_query import BindQueryRecord
-    rec = BindQueryRecord(
-        pairs=[tuple(p) for p in r["pairs"]],
-        query_k=int(r["query_k"]),
-        fmt=str(r.get("fmt","train")),
-        gap_max=int(r.get("gap_max",0)),
-    )
-    return encode(rec, vocab, noise_vocab=noise_vocab, max_len=max_len)
 
 def build_eval_sets(cfg: Dict, seed: int) -> Dict[str, List[Dict]]:
     rng = random.Random(seed)
@@ -143,19 +158,27 @@ def build_eval_sets(cfg: Dict, seed: int) -> Dict[str, List[Dict]]:
 
 def dump_english_examples(out_dir: str, eval_sets: Dict[str, List[Dict]], n: int = 8):
     os.makedirs(out_dir, exist_ok=True)
+    from bihmoe.tasks.bind_query import BindQueryRecord, solve
+
     for split, recs in eval_sets.items():
         path = os.path.join(out_dir, f"examples_{split}.txt")
         with open(path, "w", encoding="utf-8") as f:
             for r in recs[:n]:
                 f.write(render_bind_query_q(r))
                 f.write("\n")
-                # gold
-                from bihmoe.tasks.bind_query import BindQueryRecord
-                from bihmoe.tasks.bind_query import solve
                 rec = BindQueryRecord(pairs=[tuple(p) for p in r["pairs"]], query_k=int(r["query_k"]), fmt=r.get("fmt","train"), gap_max=int(r.get("gap_max",0)))
                 gold = solve(rec)
                 f.write(render_bind_query_a(gold))
                 f.write("\n" + ("-"*60) + "\n")
+
+def mem_snapshot():
+    if not torch.cuda.is_available():
+        return {}
+    return {
+        "cuda_alloc": int(torch.cuda.memory_allocated()),
+        "cuda_reserved": int(torch.cuda.memory_reserved()),
+        "cuda_peak": int(torch.cuda.max_memory_allocated()),
+    }
 
 def main():
     import argparse
@@ -168,25 +191,19 @@ def main():
     set_seed(seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dt = pick_dtype(str(cfg["model_common"]["dtype"]))
+    torch.backends.cuda.matmul.allow_tf32 = True if device.type=="cuda" else False
+
+    use_amp, amp_dtype, scaler = amp_setup(device, cfg["model_common"]["dtype"])
     vocab = int(cfg["task"]["vocab_size"])
 
     run_id = now_run_id(str(cfg["run"]["tag"]))
     out_dir = os.path.join(str(cfg["run"]["out_root"]), run_id)
     os.makedirs(out_dir, exist_ok=True)
 
-    # Save config + git info
     with open(os.path.join(out_dir, "config.yaml"), "w", encoding="utf-8") as f:
         yaml.safe_dump(cfg, f, sort_keys=False)
-    try:
-        import subprocess
-        git_sha = subprocess.check_output(["git","rev-parse","HEAD"], cwd=os.getcwd()).decode().strip()
-    except Exception:
-        git_sha = "unknown"
-    with open(os.path.join(out_dir, "meta.json"), "w", encoding="utf-8") as f:
-        json.dump({"run_id": run_id, "git_sha": git_sha}, f, indent=2)
 
-    # Build eval sets (fixed)
+    # Eval sets (fixed)
     eval_sets = build_eval_sets(cfg, seed=seed + 999)
     with open(os.path.join(out_dir, "eval_sets.json"), "w", encoding="utf-8") as f:
         json.dump(eval_sets, f)
@@ -199,11 +216,11 @@ def main():
         dense_layers = int(cfg["dense"]["layers"])
         dense_dff = int(cfg["dense"]["dff"])
 
-    # Build models
     d_model = int(cfg["model_common"]["d_model"])
     n_heads = int(cfg["model_common"]["n_heads"])
 
-    model_d = DenseModel(vocab, d_model, n_heads, dense_layers, dense_dff, dropout=0.0, head_mode="cls", pool="mean").to(device).to(dtype=dt)
+    # IMPORTANT: keep weights FP32; AMP handles compute dtype
+    model_d = DenseModel(vocab, d_model, n_heads, dense_layers, dense_dff, dropout=0.0, head_mode="cls", pool="mean").to(device)
     model_s = StructuredBiHMoE(
         vocab_size=vocab,
         d_model=d_model,
@@ -217,12 +234,12 @@ def main():
         workspace_tokens=int(cfg["structured"]["workspace"]),
         reconcile_every=int(cfg["structured"]["reconcile_every"]),
         dropout=0.0,
-    ).to(device).to(dtype=dt)
+    ).to(device)
 
     opt_d = torch.optim.AdamW(model_d.parameters(), lr=float(cfg["train"]["lr"]))
     opt_s = torch.optim.AdamW(model_s.parameters(), lr=float(cfg["train"]["lr"]))
 
-    # Training token pools
+    # Token pools
     tcfg = cfg["task"]
     key_ids = list(range(int(tcfg["key_start"]), int(tcfg["key_start"]) + int(tcfg["key_count"])))
     val_ids = list(range(int(tcfg["val_start"]), int(tcfg["val_start"]) + int(tcfg["val_count"])))
@@ -236,23 +253,17 @@ def main():
     noise_vocab = int(cfg["task"]["noise_vocab"])
     steps = int(cfg["train"]["steps"])
     eval_every = int(cfg["train"]["eval_every"])
+    grad_clip = float(cfg["train"].get("grad_clip", 1.0))
 
     metrics_path = os.path.join(out_dir, "metrics.jsonl")
+
     print("run_id:", run_id)
     print("out_dir:", out_dir)
-    print("device:", device, "dtype:", dt)
+    print("device:", device, "amp:", use_amp, "amp_dtype:", amp_dtype)
     print("dense_layers/dff:", dense_layers, dense_dff)
 
-    def mem_snapshot():
-        if not torch.cuda.is_available():
-            return {}
-        return {
-            "cuda_alloc": int(torch.cuda.memory_allocated()),
-            "cuda_reserved": int(torch.cuda.memory_reserved()),
-            "cuda_peak": int(torch.cuda.max_memory_allocated()),
-        }
+    autocast_ctx = torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=(use_amp and device.type=="cuda"))
 
-    # Training loop
     for step in range(1, steps + 1):
         rng = random.Random((seed * 1_000_000) + step)
 
@@ -271,32 +282,58 @@ def main():
 
         # --- Structured step ---
         opt_s.zero_grad(set_to_none=True)
-        logits_s = model_s(inp)
-        loss_s = F.cross_entropy(logits_s.float(), tgt)
-        loss_s.backward()
-        opt_s.step()
+        with autocast_ctx:
+            logits_s = model_s(inp)
+            loss_s = F.cross_entropy(logits_s.float(), tgt)
+
+        if not torch.isfinite(loss_s):
+            print("NON-FINITE loss_s at step", step, "=", float(loss_s))
+            break
+
+        if scaler is not None and scaler.is_enabled():
+            scaler.scale(loss_s).backward()
+            scaler.unscale_(opt_s)
+            torch.nn.utils.clip_grad_norm_(model_s.parameters(), grad_clip)
+            scaler.step(opt_s)
+        else:
+            loss_s.backward()
+            torch.nn.utils.clip_grad_norm_(model_s.parameters(), grad_clip)
+            opt_s.step()
 
         # --- Dense step ---
         opt_d.zero_grad(set_to_none=True)
-        logits_d = model_d(inp)
-        loss_d = F.cross_entropy(logits_d.float(), tgt)
-        loss_d.backward()
-        opt_d.step()
+        with autocast_ctx:
+            logits_d = model_d(inp)
+            loss_d = F.cross_entropy(logits_d.float(), tgt)
+
+        if not torch.isfinite(loss_d):
+            print("NON-FINITE loss_d at step", step, "=", float(loss_d))
+            break
+
+        if scaler is not None and scaler.is_enabled():
+            scaler.scale(loss_d).backward()
+            scaler.unscale_(opt_d)
+            torch.nn.utils.clip_grad_norm_(model_d.parameters(), grad_clip)
+            scaler.step(opt_d)
+            scaler.update()
+        else:
+            loss_d.backward()
+            torch.nn.utils.clip_grad_norm_(model_d.parameters(), grad_clip)
+            opt_d.step()
 
         # Eval + log
         if step % eval_every == 0 or step == 1:
             model_s.eval()
             model_d.eval()
-            torch.cuda.reset_peak_memory_stats() if torch.cuda.is_available() else None
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
 
             metrics = {"step": step, "loss_s_train": float(loss_s.item()), "loss_d_train": float(loss_d.item())}
-
             for split in ["iid","ood","pert"]:
-                m = eval_split(model_s, model_d, device, dt, split, eval_sets[split], cfg)
-                metrics.update(m)
+                metrics.update(eval_split(model_s, model_d, device, use_amp, amp_dtype, split, eval_sets[split], cfg))
 
             ms = mem_snapshot()
-            metrics.update({k: v for k, v in ms.items()})
+            metrics.update(ms)
             metrics["cuda_alloc_h"] = fmt_bytes(metrics.get("cuda_alloc",0))
             metrics["cuda_reserved_h"] = fmt_bytes(metrics.get("cuda_reserved",0))
             metrics["cuda_peak_h"] = fmt_bytes(metrics.get("cuda_peak",0))
@@ -304,7 +341,7 @@ def main():
             with open(metrics_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(metrics) + "\n")
 
-            print(json.dumps(metrics, indent=None))
+            print(json.dumps(metrics))
 
             model_s.train()
             model_d.train()
