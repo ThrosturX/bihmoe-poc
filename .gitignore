@@ -1,0 +1,15 @@
+# Python / tooling
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.ipynb_checkpoints/
+
+# Local artifacts (never commit)
+runs/*
+!runs/README.md
+!runs/.gitkeep
+
+# Optional local caches
+data/cache/
+data/generated/
