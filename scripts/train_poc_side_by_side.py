@@ -19,19 +19,14 @@ def now_run_id(tag: str) -> str:
     return time.strftime("%Y%m%d-%H%M%S") + f"_{tag}"
 
 def amp_setup(device: torch.device, mode: str):
-    """
-    mode: "fp32" | "fp16" | "bf16"
-    Returns: (use_amp, amp_dtype, scaler_or_none)
-    """
     mode = str(mode).lower()
     if device.type != "cuda":
         return (False, None, None)
 
     if mode == "bf16":
-        # some consumer cards may not truly support bf16; pytorch provides a helper
         try:
             if hasattr(torch.cuda, "is_bf16_supported") and not torch.cuda.is_bf16_supported():
-                print("WARN: bf16 not supported on this CUDA device; falling back to fp16 AMP")
+                print("WARN: bf16 not supported; falling back to fp16 AMP")
                 mode = "fp16"
         except Exception:
             mode = "fp16"
@@ -85,37 +80,49 @@ def eval_split(model_s, model_d, device, use_amp: bool, amp_dtype, split_name: s
     vocab = int(cfg["task"]["vocab_size"])
     max_len = int(cfg["train"]["seq_max_len"])
     noise_vocab = int(cfg["task"]["noise_vocab"])
+    eval_bs = int(cfg["train"].get("eval_batch_size", 64))
 
     y_gold, y_pred_s, y_pred_d = [], [], []
-    losses_s, losses_d = [], []
+    sum_loss_s, sum_loss_d = 0.0, 0.0
     disag, incorrect = [], []
 
     autocast_ctx = torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=(use_amp and device.type=="cuda"))
 
-    for r in records:
-        ids, tgt = encode_obj(r, vocab, noise_vocab, max_len)
-        inp = collate([ids], pad_id=0, max_len=max_len).to(device)
+    n_total = 0
+    for i in range(0, len(records), eval_bs):
+        chunk = records[i:i+eval_bs]
+        batch_ids, batch_tgt = [], []
+        for r in chunk:
+            ids, tgt = encode_obj(r, vocab, noise_vocab, max_len)
+            batch_ids.append(ids)
+            batch_tgt.append(tgt)
+
+        inp = collate(batch_ids, pad_id=0, max_len=max_len).to(device)
+        tgt = torch.tensor(batch_tgt, device=device, dtype=torch.long)
 
         with autocast_ctx:
             logits_s, aux = model_s(inp, return_aux=True)
             logits_d = model_d(inp)
 
-        loss_s = F.cross_entropy(logits_s.float(), torch.tensor([tgt], device=device))
-        loss_d = F.cross_entropy(logits_d.float(), torch.tensor([tgt], device=device))
+        # sum losses for proper averaging
+        loss_s = F.cross_entropy(logits_s.float(), tgt, reduction="sum")
+        loss_d = F.cross_entropy(logits_d.float(), tgt, reduction="sum")
 
-        ps = int(torch.argmax(logits_s, dim=-1).item())
-        pd = int(torch.argmax(logits_d, dim=-1).item())
+        ps = torch.argmax(logits_s, dim=-1).detach().cpu().numpy().astype(np.int64)
+        pd = torch.argmax(logits_d, dim=-1).detach().cpu().numpy().astype(np.int64)
 
-        y_gold.append(tgt)
-        y_pred_s.append(ps)
-        y_pred_d.append(pd)
-        losses_s.append(float(loss_s.item()))
-        losses_d.append(float(loss_d.item()))
+        y_gold.extend(batch_tgt)
+        y_pred_s.extend(ps.tolist())
+        y_pred_d.extend(pd.tolist())
 
-        dk = float(aux["sym_kl"].float().item())
-        disag.append(dk)
-        err = 1 if ps != tgt else 0
-        incorrect.append(err)
+        dk = aux["sym_kl"].float().detach().cpu().numpy()
+        disag.extend(dk.tolist())
+        incorrect.extend((ps != np.array(batch_tgt, dtype=np.int64)).astype(np.int64).tolist())
+
+        bs = len(batch_tgt)
+        n_total += bs
+        sum_loss_s += float(loss_s.item())
+        sum_loss_d += float(loss_d.item())
 
     y_gold_np = np.array(y_gold, dtype=np.int64)
     acc_s = accuracy(np.array(y_pred_s), y_gold_np)
@@ -125,8 +132,8 @@ def eval_split(model_s, model_d, device, use_amp: bool, amp_dtype, split_name: s
     incorrect_np = np.array(incorrect, dtype=np.int64)
 
     return {
-        f"{split_name}/loss_s": float(np.mean(losses_s)),
-        f"{split_name}/loss_d": float(np.mean(losses_d)),
+        f"{split_name}/loss_s": float(sum_loss_s / max(1, n_total)),
+        f"{split_name}/loss_d": float(sum_loss_d / max(1, n_total)),
         f"{split_name}/acc_s": acc_s,
         f"{split_name}/acc_d": acc_d,
         f"{split_name}/disagree_mean": float(disag_np.mean()),
@@ -150,10 +157,42 @@ def build_eval_sets(cfg: Dict, seed: int) -> Dict[str, List[Dict]]:
             out.append(record_to_json(rec))
         return out
 
+    n_iid   = int(cfg["train"].get("eval_size_iid", 256))
+    n_ood   = int(cfg["train"].get("eval_size_ood", 256))
+    n_pert  = int(cfg["train"].get("eval_size_pert", 256))
+    n_long  = int(cfg["train"].get("eval_size_long", n_ood))
+    n_braid = int(cfg["train"].get("eval_size_braid", n_pert))
+
     return {
-        "iid": mk(int(cfg["train"]["eval_size_iid"]), int(scfg["train_pairs_min"]), int(scfg["train_pairs_max"]), fmt="train", gap_max=0),
-        "ood": mk(int(cfg["train"]["eval_size_ood"]), int(scfg["ood_pairs_min"]), int(scfg["ood_pairs_max"]), fmt="train", gap_max=0),
-        "pert": mk(int(cfg["train"]["eval_size_pert"]), int(scfg["train_pairs_min"]), int(scfg["train_pairs_max"]), fmt="perturb_gap", gap_max=int(scfg["pert_gap_max"])),
+        "iid": mk(n_iid, int(scfg["train_pairs_min"]), int(scfg["train_pairs_max"]), fmt="train", gap_max=0),
+        "ood": mk(n_ood, int(scfg["ood_pairs_min"]), int(scfg["ood_pairs_max"]), fmt="train", gap_max=0),
+
+        # OOD length+noise (forces longer contexts)
+        "ood_long": mk(
+            n_long,
+            int(scfg.get("long_pairs_min", scfg["ood_pairs_min"])),
+            int(scfg.get("long_pairs_max", scfg["ood_pairs_max"])),
+            fmt="perturb_gap",
+            gap_max=int(scfg.get("long_gap_max", max(12, int(scfg.get("pert_gap_max", 6))*2))),
+        ),
+
+        # Structure-break: braid (keys block then values block)
+        "braid": mk(
+            n_braid,
+            int(scfg["train_pairs_min"]),
+            int(scfg["train_pairs_max"]),
+            fmt="braid",
+            gap_max=int(scfg.get("braid_gap_max", 0)),
+        ),
+
+        # Existing perturb (adjacent binding but with gaps)
+        "pert": mk(
+            n_pert,
+            int(scfg["train_pairs_min"]),
+            int(scfg["train_pairs_max"]),
+            fmt="perturb_gap",
+            gap_max=int(scfg.get("pert_gap_max", 6)),
+        ),
     }
 
 def dump_english_examples(out_dir: str, eval_sets: Dict[str, List[Dict]], n: int = 8):
@@ -166,7 +205,12 @@ def dump_english_examples(out_dir: str, eval_sets: Dict[str, List[Dict]], n: int
             for r in recs[:n]:
                 f.write(render_bind_query_q(r))
                 f.write("\n")
-                rec = BindQueryRecord(pairs=[tuple(p) for p in r["pairs"]], query_k=int(r["query_k"]), fmt=r.get("fmt","train"), gap_max=int(r.get("gap_max",0)))
+                rec = BindQueryRecord(
+                    pairs=[tuple(p) for p in r["pairs"]],
+                    query_k=int(r["query_k"]),
+                    fmt=r.get("fmt","train"),
+                    gap_max=int(r.get("gap_max",0)),
+                )
                 gold = solve(rec)
                 f.write(render_bind_query_a(gold))
                 f.write("\n" + ("-"*60) + "\n")
@@ -191,7 +235,8 @@ def main():
     set_seed(seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    torch.backends.cuda.matmul.allow_tf32 = True if device.type=="cuda" else False
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
 
     use_amp, amp_dtype, scaler = amp_setup(device, cfg["model_common"]["dtype"])
     vocab = int(cfg["task"]["vocab_size"])
@@ -219,7 +264,7 @@ def main():
     d_model = int(cfg["model_common"]["d_model"])
     n_heads = int(cfg["model_common"]["n_heads"])
 
-    # IMPORTANT: keep weights FP32; AMP handles compute dtype
+    # Keep weights fp32; AMP handles compute dtype
     model_d = DenseModel(vocab, d_model, n_heads, dense_layers, dense_dff, dropout=0.0, head_mode="cls", pool="mean").to(device)
     model_s = StructuredBiHMoE(
         vocab_size=vocab,
@@ -267,9 +312,8 @@ def main():
     for step in range(1, steps + 1):
         rng = random.Random((seed * 1_000_000) + step)
 
-        # Build batch
-        recs = []
-        tgts = []
+        # Build batch (train format only)
+        recs, tgts = [], []
         for _ in range(batch):
             npairs = rng.randint(train_min, train_max)
             rec = make_record(rng, npairs, key_ids, val_ids, fmt="train", gap_max=0)
@@ -329,7 +373,8 @@ def main():
                 torch.cuda.reset_peak_memory_stats()
 
             metrics = {"step": step, "loss_s_train": float(loss_s.item()), "loss_d_train": float(loss_d.item())}
-            for split in ["iid","ood","pert"]:
+
+            for split in ["iid","ood","ood_long","braid","pert"]:
                 metrics.update(eval_split(model_s, model_d, device, use_amp, amp_dtype, split, eval_sets[split], cfg))
 
             ms = mem_snapshot()

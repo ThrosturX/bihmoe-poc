@@ -20,12 +20,19 @@ train:
   eval_size_ood: 1024
   eval_size_pert: 1024
   grad_clip: 1.0
+  eval_size_long: 1024
+  eval_size_braid: 1024
+  eval_batch_size: 64
 splits:
   train_pairs_min: 2
   train_pairs_max: 6
   ood_pairs_min: 7
   ood_pairs_max: 12
   pert_gap_max: 6
+  long_pairs_min: 7
+  long_pairs_max: 12
+  long_gap_max: 12
+  braid_gap_max: 0
 model_common:
   d_model: 384
   n_heads: 6
