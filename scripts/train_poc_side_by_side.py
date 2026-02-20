@@ -8,12 +8,67 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from rich.console import Console
+from rich.table import Table
+
 from bihmoe.models.dense import DenseModel
 from bihmoe.models.structured import StructuredBiHMoE
 from bihmoe.tasks.bind_query import make_record, encode, record_to_json
 from bihmoe.render.english import render_bind_query_q, render_bind_query_a
 from bihmoe.utils.misc import set_seed, fmt_bytes
 from bihmoe.utils.metrics import accuracy
+
+console = Console()
+
+def _fmt(x, nd=4):
+    try:
+        if x != x:  # NaN
+            return "NaN"
+        return f"{float(x):.{nd}f}"
+    except Exception:
+        return str(x)
+
+def print_metrics_pretty(metrics: dict) -> None:
+    step = metrics.get("step", "?")
+    # Compact one-line summary first (corner-of-eye)
+    line = (
+        f"step={step} "
+        f"iid {metrics.get('iid/acc_s',0):.3f}/{metrics.get('iid/acc_d',0):.3f} "
+        f"ood {metrics.get('ood/acc_s',0):.3f}/{metrics.get('ood/acc_d',0):.3f} "
+        f"long {metrics.get('ood_long/acc_s',0):.3f}/{metrics.get('ood_long/acc_d',0):.3f} "
+        f"braid {metrics.get('braid/acc_s',0):.3f}/{metrics.get('braid/acc_d',0):.3f} "
+        f"pert {metrics.get('pert/acc_s',0):.3f}/{metrics.get('pert/acc_d',0):.3f}"
+    )
+    console.rule(f"[bold]Step {step}[/bold]")
+    console.print(line)
+
+    table = Table(show_header=True, header_style="bold")
+    table.add_column("split")
+    table.add_column("acc_s", justify="right")
+    table.add_column("acc_d", justify="right")
+    table.add_column("loss_s", justify="right")
+    table.add_column("loss_d", justify="right")
+    table.add_column("disagree μ", justify="right")
+    table.add_column("disagree(c)", justify="right")
+    table.add_column("disagree(!c)", justify="right")
+
+    for split in ["iid", "ood", "ood_long", "braid", "pert"]:
+        table.add_row(
+            split,
+            _fmt(metrics.get(f"{split}/acc_s"), 4),
+            _fmt(metrics.get(f"{split}/acc_d"), 4),
+            _fmt(metrics.get(f"{split}/loss_s"), 4),
+            _fmt(metrics.get(f"{split}/loss_d"), 4),
+            _fmt(metrics.get(f"{split}/disagree_mean"), 4),
+            _fmt(metrics.get(f"{split}/disagree_correct_mean"), 4),
+            _fmt(metrics.get(f"{split}/disagree_incorrect_mean"), 4),
+        )
+
+    console.print(table)
+    console.print(
+        f"train loss: S={_fmt(metrics.get('loss_s_train'),4)}  D={_fmt(metrics.get('loss_d_train'),4)}   "
+        f"cuda_peak={metrics.get('cuda_peak_h','?')} reserved={metrics.get('cuda_reserved_h','?')}"
+    )
 
 def now_run_id(tag: str) -> str:
     return time.strftime("%Y%m%d-%H%M%S") + f"_{tag}"
@@ -372,7 +427,7 @@ def main():
             with open(metrics_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(metrics) + "\n")
 
-            print(json.dumps(metrics))
+            print_metrics_pretty(metrics)
             model_s.train()
             model_d.train()
 
