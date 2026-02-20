@@ -35,12 +35,12 @@ def print_metrics_pretty(metrics: dict) -> None:
     step = metrics.get("step", "?")
     line = (
         f"step={step} "
-        f"iid {metrics.get('iid/acc_s',0):.3f}/{metrics.get('iid/acc_d',0):.3f} "
-        f"ood {metrics.get('ood/acc_s',0):.3f}/{metrics.get('ood/acc_d',0):.3f} "
-        f"long {metrics.get('ood_long/acc_s',0):.3f}/{metrics.get('ood_long/acc_d',0):.3f} "
-        f"braid {metrics.get('braid/acc_s',0):.3f}/{metrics.get('braid/acc_d',0):.3f} "
-        f"pert {metrics.get('pert/acc_s',0):.3f}/{metrics.get('pert/acc_d',0):.3f}"
-    )
+        f"iid {metrics.get('iid/acc_s',0):.3f}/{metrics.get('iid/acc_d',0):.3f} (Δ {metrics.get('iid/acc_s',0)-metrics.get('iid/acc_d',0):+.3f}) "
+        f"ood {metrics.get('ood/acc_s',0):.3f}/{metrics.get('ood/acc_d',0):.3f} (Δ {metrics.get('ood/acc_s',0)-metrics.get('ood/acc_d',0):+.3f}) "
+        f"long {metrics.get('ood_long/acc_s',0):.3f}/{metrics.get('ood_long/acc_d',0):.3f} (Δ {metrics.get('ood_long/acc_s',0)-metrics.get('ood_long/acc_d',0):+.3f}) "
+        f"braid {metrics.get('braid/acc_s',0):.3f}/{metrics.get('braid/acc_d',0):.3f} (Δ {metrics.get('braid/acc_s',0)-metrics.get('braid/acc_d',0):+.3f}) "
+        f"pert {metrics.get('pert/acc_s',0):.3f}/{metrics.get('pert/acc_d',0):.3f} (Δ {metrics.get('pert/acc_s',0)-metrics.get('pert/acc_d',0):+.3f})"
+    ))
     console.rule(f"[bold]Step {step}[/bold]")
     console.print(line)
 
