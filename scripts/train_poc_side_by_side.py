@@ -1,7 +1,7 @@
 from __future__ import annotations
 import os, json, time
 import random
-from typing import Dict, List, Tuple
+from typing import Dict, List, Tuple, Callable
 
 import yaml
 import numpy as np
@@ -13,16 +13,19 @@ from rich.table import Table
 
 from bihmoe.models.dense import DenseModel
 from bihmoe.models.structured import StructuredBiHMoE
-from bihmoe.tasks.bind_query import make_record, encode, record_to_json
-from bihmoe.render.english import render_bind_query_q, render_bind_query_a
 from bihmoe.utils.misc import set_seed, fmt_bytes
 from bihmoe.utils.metrics import accuracy
+
+from bihmoe.render.english import (
+    render_bind_query_q, render_bind_query_a,
+    render_twohop_q, render_twohop_a,
+)
 
 console = Console()
 
 def _fmt(x, nd=4):
     try:
-        if x != x:  # NaN
+        if x != x:
             return "NaN"
         return f"{float(x):.{nd}f}"
     except Exception:
@@ -30,7 +33,6 @@ def _fmt(x, nd=4):
 
 def print_metrics_pretty(metrics: dict) -> None:
     step = metrics.get("step", "?")
-    # Compact one-line summary first (corner-of-eye)
     line = (
         f"step={step} "
         f"iid {metrics.get('iid/acc_s',0):.3f}/{metrics.get('iid/acc_d',0):.3f} "
@@ -63,7 +65,6 @@ def print_metrics_pretty(metrics: dict) -> None:
             _fmt(metrics.get(f"{split}/disagree_correct_mean"), 4),
             _fmt(metrics.get(f"{split}/disagree_incorrect_mean"), 4),
         )
-
     console.print(table)
     console.print(
         f"train loss: S={_fmt(metrics.get('loss_s_train'),4)}  D={_fmt(metrics.get('loss_d_train'),4)}   "
@@ -80,7 +81,7 @@ def amp_setup(device: torch.device, mode: str):
     if mode == "bf16":
         try:
             if hasattr(torch.cuda, "is_bf16_supported") and not torch.cuda.is_bf16_supported():
-                print("WARN: bf16 not supported; falling back to fp16 AMP")
+                console.print("WARN: bf16 not supported; falling back to fp16 AMP")
                 mode = "fp16"
         except Exception:
             mode = "fp16"
@@ -113,18 +114,15 @@ def collate(batch_ids: List[List[int]], pad_id: int, max_len: int) -> torch.Tens
         out[i, :len(ids)] = torch.tensor(ids, dtype=torch.long)
     return out
 
-def encode_obj(r: Dict, vocab: int, noise_vocab: int, max_len: int):
-    from bihmoe.tasks.bind_query import BindQueryRecord
-    rec = BindQueryRecord(
-        pairs=[tuple(p) for p in r["pairs"]],
-        query_k=int(r["query_k"]),
-        fmt=str(r.get("fmt","train")),
-        gap_max=int(r.get("gap_max",0)),
-    )
-    return encode(rec, vocab, noise_vocab=noise_vocab, max_len=max_len)
-
 @torch.no_grad()
-def eval_split(model_s, model_d, device, use_amp: bool, amp_dtype, split_name: str, records: List[Dict], cfg: Dict) -> Dict:
+def eval_split(
+    model_s, model_d,
+    device, use_amp: bool, amp_dtype,
+    split_name: str,
+    records: List[Dict],
+    cfg: Dict,
+    encode_obj: Callable[[Dict,int,int,int], Tuple[List[int], int]],
+) -> Dict:
     vocab = int(cfg["task"]["vocab_size"])
     max_len = int(cfg["train"]["seq_max_len"])
     noise_vocab = int(cfg["task"]["noise_vocab"])
@@ -188,20 +186,24 @@ def eval_split(model_s, model_d, device, use_amp: bool, amp_dtype, split_name: s
         f"{split_name}/disagree_incorrect_mean": float(disag_np[incorrect_np==1].mean()) if (incorrect_np==1).any() else float("nan"),
     }
 
-def build_eval_sets(cfg: Dict, seed: int) -> Dict[str, List[Dict]]:
+def build_eval_sets(cfg: Dict, seed: int, make_record_fn, record_to_json_fn) -> Dict[str, List[Dict]]:
     rng = random.Random(seed)
     tcfg = cfg["task"]
     scfg = cfg["splits"]
 
+    # IDs vary by task; the make_record_fn will validate usage
     key_ids = list(range(int(tcfg["key_start"]), int(tcfg["key_start"]) + int(tcfg["key_count"])))
     val_ids = list(range(int(tcfg["val_start"]), int(tcfg["val_start"]) + int(tcfg["val_count"])))
+    mid_ids = list(range(int(tcfg.get("mid_start", 1024)), int(tcfg.get("mid_start", 1024)) + int(tcfg.get("mid_count", 128))))
 
     def mk(n, nmin, nmax, fmt="train", gap_max=0):
         out = []
         for _ in range(n):
             npairs = rng.randint(nmin, nmax)
-            rec = make_record(rng, npairs, key_ids, val_ids, fmt=fmt, gap_max=gap_max)
-            out.append(record_to_json(rec))
+            rec = make_record_fn(rng, npairs, key_ids, mid_ids, val_ids, fmt=fmt, gap_max=gap_max) \
+                  if tcfg["name"] == "twohop_bind" \
+                  else make_record_fn(rng, npairs, key_ids, val_ids, fmt=fmt, gap_max=gap_max)
+            out.append(record_to_json_fn(rec))
         return out
 
     n_iid   = int(cfg["train"].get("eval_size_iid", 256))
@@ -236,24 +238,16 @@ def build_eval_sets(cfg: Dict, seed: int) -> Dict[str, List[Dict]]:
         ),
     }
 
-def dump_english_examples(out_dir: str, eval_sets: Dict[str, List[Dict]], n: int = 8):
+def dump_english_examples(out_dir: str, eval_sets: Dict[str, List[Dict]], n: int, render_q, render_a, solve_from_json):
     os.makedirs(out_dir, exist_ok=True)
-    from bihmoe.tasks.bind_query import BindQueryRecord, solve
-
     for split, recs in eval_sets.items():
         path = os.path.join(out_dir, f"examples_{split}.txt")
         with open(path, "w", encoding="utf-8") as f:
             for r in recs[:n]:
-                f.write(render_bind_query_q(r))
+                f.write(render_q(r))
                 f.write("\n")
-                rec = BindQueryRecord(
-                    pairs=[tuple(p) for p in r["pairs"]],
-                    query_k=int(r["query_k"]),
-                    fmt=r.get("fmt","train"),
-                    gap_max=int(r.get("gap_max",0)),
-                )
-                gold = solve(rec)
-                f.write(render_bind_query_a(gold))
+                gold = solve_from_json(r)
+                f.write(render_a(gold))
                 f.write("\n" + ("-"*60) + "\n")
 
 def mem_snapshot():
@@ -289,11 +283,50 @@ def main():
     with open(os.path.join(out_dir, "config.yaml"), "w", encoding="utf-8") as f:
         yaml.safe_dump(cfg, f, sort_keys=False)
 
-    eval_sets = build_eval_sets(cfg, seed=seed + 999)
+    # --- Task selection ---
+    task_name = str(cfg["task"]["name"])
+    if task_name == "bind_query":
+        from bihmoe.tasks.bind_query import make_record as mk, record_to_json as r2j, encode as enc, BindQueryRecord, solve
+        def encode_obj(r: Dict, vocab: int, noise_vocab: int, max_len: int):
+            rec = BindQueryRecord(pairs=[tuple(p) for p in r["pairs"]], query_k=int(r["query_k"]), fmt=str(r.get("fmt","train")), gap_max=int(r.get("gap_max",0)))
+            return enc(rec, vocab, noise_vocab=noise_vocab, max_len=max_len)
+        def solve_from_json(r: Dict) -> int:
+            rec = BindQueryRecord(pairs=[tuple(p) for p in r["pairs"]], query_k=int(r["query_k"]), fmt=str(r.get("fmt","train")), gap_max=int(r.get("gap_max",0)))
+            return solve(rec)
+        render_q, render_a = render_bind_query_q, render_bind_query_a
+
+    elif task_name == "twohop_bind":
+        from bihmoe.tasks.twohop_bind import make_record as mk2, record_to_json as r2j2, encode as enc2, TwoHopBindRecord, solve as solve2
+        def encode_obj(r: Dict, vocab: int, noise_vocab: int, max_len: int):
+            rec = TwoHopBindRecord(
+                f_pairs=[tuple(p) for p in r["f_pairs"]],
+                g_pairs=[tuple(p) for p in r["g_pairs"]],
+                query_k=int(r["query_k"]),
+                fmt=str(r.get("fmt","train")),
+                gap_max=int(r.get("gap_max",0)),
+            )
+            return enc2(rec, vocab, noise_vocab=noise_vocab, max_len=max_len)
+        def solve_from_json(r: Dict) -> int:
+            rec = TwoHopBindRecord(
+                f_pairs=[tuple(p) for p in r["f_pairs"]],
+                g_pairs=[tuple(p) for p in r["g_pairs"]],
+                query_k=int(r["query_k"]),
+                fmt=str(r.get("fmt","train")),
+                gap_max=int(r.get("gap_max",0)),
+            )
+            return solve2(rec)
+        mk, r2j, enc = mk2, r2j2, enc2
+        render_q, render_a = render_twohop_q, render_twohop_a
+    else:
+        raise SystemExit(f"Unknown task.name={task_name}")
+
+    # Eval sets (fixed)
+    eval_sets = build_eval_sets(cfg, seed=seed + 999, make_record_fn=mk, record_to_json_fn=r2j)
     with open(os.path.join(out_dir, "eval_sets.json"), "w", encoding="utf-8") as f:
         json.dump(eval_sets, f)
-    dump_english_examples(out_dir, eval_sets, n=8)
+    dump_english_examples(out_dir, eval_sets, n=8, render_q=render_q, render_a=render_a, solve_from_json=solve_from_json)
 
+    # Dense compute-match
     if bool(cfg["dense"].get("auto_from_struct", True)):
         dense_layers, dense_dff = compute_match_dense(cfg["structured"], int(cfg["dense"].get("round_multiple",256)))
     else:
@@ -303,7 +336,6 @@ def main():
     d_model = int(cfg["model_common"]["d_model"])
     n_heads = int(cfg["model_common"]["n_heads"])
 
-    # Dense uses last non-pad pooling by default for query-aware readout
     model_d = DenseModel(
         vocab_size=vocab, d_model=d_model, n_heads=n_heads,
         n_layers=dense_layers, d_ff=dense_dff,
@@ -329,9 +361,11 @@ def main():
     opt_d = torch.optim.AdamW(model_d.parameters(), lr=float(cfg["train"]["lr"]))
     opt_s = torch.optim.AdamW(model_s.parameters(), lr=float(cfg["train"]["lr"]))
 
+    # ID pools
     tcfg = cfg["task"]
     key_ids = list(range(int(tcfg["key_start"]), int(tcfg["key_start"]) + int(tcfg["key_count"])))
     val_ids = list(range(int(tcfg["val_start"]), int(tcfg["val_start"]) + int(tcfg["val_count"])))
+    mid_ids = list(range(int(tcfg.get("mid_start", 1024)), int(tcfg.get("mid_start", 1024)) + int(tcfg.get("mid_count", 128))))
 
     scfg = cfg["splits"]
     train_min = int(scfg["train_pairs_min"])
@@ -346,24 +380,30 @@ def main():
 
     metrics_path = os.path.join(out_dir, "metrics.jsonl")
 
-    print("run_id:", run_id)
-    print("out_dir:", out_dir)
-    print("device:", device, "amp:", use_amp, "amp_dtype:", amp_dtype)
-    print("dense_layers/dff:", dense_layers, dense_dff)
+    console.print(f"run_id: {run_id}")
+    console.print(f"out_dir: {out_dir}")
+    console.print(f"task: {task_name}")
+    console.print(f"device: {device} amp: {use_amp} amp_dtype: {amp_dtype}")
+    console.print(f"dense_layers/dff: {dense_layers} {dense_dff}")
 
     autocast_ctx = torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=(use_amp and device.type=="cuda"))
 
-    for step in range(1, steps + 1):
+    def make_train_batch(step: int):
         rng = random.Random((seed * 1_000_000) + step)
-
         recs, tgts = [], []
         for _ in range(batch):
             npairs = rng.randint(train_min, train_max)
-            rec = make_record(rng, npairs, key_ids, val_ids, fmt="train", gap_max=0)
-            ids, tgt = encode(rec, vocab, noise_vocab=noise_vocab, max_len=max_len)
+            if task_name == "twohop_bind":
+                rec = mk(rng, npairs, key_ids, mid_ids, val_ids, fmt="train", gap_max=0)
+            else:
+                rec = mk(rng, npairs, key_ids, val_ids, fmt="train", gap_max=0)
+            ids, tgt = enc(rec, vocab, noise_vocab=noise_vocab, max_len=max_len)
             recs.append(ids)
             tgts.append(tgt)
+        return recs, tgts
 
+    for step in range(1, steps + 1):
+        recs, tgts = make_train_batch(step)
         inp = collate(recs, pad_id=0, max_len=max_len).to(device)
         tgt = torch.tensor(tgts, device=device, dtype=torch.long)
 
@@ -372,11 +412,9 @@ def main():
         with autocast_ctx:
             logits_s = model_s(inp)
             loss_s = F.cross_entropy(logits_s.float(), tgt)
-
         if not torch.isfinite(loss_s):
-            print("NON-FINITE loss_s at step", step, "=", float(loss_s))
+            console.print(f"NON-FINITE loss_s at step {step} = {float(loss_s)}")
             break
-
         if scaler is not None and scaler.is_enabled():
             scaler.scale(loss_s).backward()
             scaler.unscale_(opt_s)
@@ -392,11 +430,9 @@ def main():
         with autocast_ctx:
             logits_d = model_d(inp)
             loss_d = F.cross_entropy(logits_d.float(), tgt)
-
         if not torch.isfinite(loss_d):
-            print("NON-FINITE loss_d at step", step, "=", float(loss_d))
+            console.print(f"NON-FINITE loss_d at step {step} = {float(loss_d)}")
             break
-
         if scaler is not None and scaler.is_enabled():
             scaler.scale(loss_d).backward()
             scaler.unscale_(opt_d)
@@ -416,22 +452,27 @@ def main():
 
             metrics = {"step": step, "loss_s_train": float(loss_s.item()), "loss_d_train": float(loss_d.item())}
             for split in ["iid","ood","ood_long","braid","pert"]:
-                metrics.update(eval_split(model_s, model_d, device, use_amp, amp_dtype, split, eval_sets[split], cfg))
+                metrics.update(eval_split(model_s, model_d, device, use_amp, amp_dtype, split, eval_sets[split], cfg, encode_obj))
 
-            ms = mem_snapshot()
-            metrics.update(ms)
-            metrics["cuda_alloc_h"] = fmt_bytes(metrics.get("cuda_alloc",0))
-            metrics["cuda_reserved_h"] = fmt_bytes(metrics.get("cuda_reserved",0))
-            metrics["cuda_peak_h"] = fmt_bytes(metrics.get("cuda_peak",0))
+            if torch.cuda.is_available():
+                metrics.update({
+                    "cuda_alloc": int(torch.cuda.memory_allocated()),
+                    "cuda_reserved": int(torch.cuda.memory_reserved()),
+                    "cuda_peak": int(torch.cuda.max_memory_allocated()),
+                })
+                metrics["cuda_alloc_h"] = fmt_bytes(metrics.get("cuda_alloc",0))
+                metrics["cuda_reserved_h"] = fmt_bytes(metrics.get("cuda_reserved",0))
+                metrics["cuda_peak_h"] = fmt_bytes(metrics.get("cuda_peak",0))
 
             with open(metrics_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(metrics) + "\n")
 
             print_metrics_pretty(metrics)
+
             model_s.train()
             model_d.train()
 
-    print("done:", out_dir)
+    console.print(f"done: {out_dir}")
 
 if __name__ == "__main__":
     main()
