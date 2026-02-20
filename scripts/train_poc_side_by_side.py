@@ -33,14 +33,23 @@ def _fmt(x, nd=4):
 
 def print_metrics_pretty(metrics: dict) -> None:
     step = metrics.get("step", "?")
-    line = (
-        f"step={step} "
-        f"iid {metrics.get('iid/acc_s',0):.3f}/{metrics.get('iid/acc_d',0):.3f} (Δ {metrics.get('iid/acc_s',0)-metrics.get('iid/acc_d',0):+.3f}) "
-        f"ood {metrics.get('ood/acc_s',0):.3f}/{metrics.get('ood/acc_d',0):.3f} (Δ {metrics.get('ood/acc_s',0)-metrics.get('ood/acc_d',0):+.3f}) "
-        f"long {metrics.get('ood_long/acc_s',0):.3f}/{metrics.get('ood_long/acc_d',0):.3f} (Δ {metrics.get('ood_long/acc_s',0)-metrics.get('ood_long/acc_d',0):+.3f}) "
-        f"braid {metrics.get('braid/acc_s',0):.3f}/{metrics.get('braid/acc_d',0):.3f} (Δ {metrics.get('braid/acc_s',0)-metrics.get('braid/acc_d',0):+.3f}) "
-        f"pert {metrics.get('pert/acc_s',0):.3f}/{metrics.get('pert/acc_d',0):.3f} (Δ {metrics.get('pert/acc_s',0)-metrics.get('pert/acc_d',0):+.3f})"
-    ))
+
+    def pair(split: str) -> str:
+        s_acc = float(metrics.get(f"{split}/acc_s", 0.0))
+        d_acc = float(metrics.get(f"{split}/acc_d", 0.0))
+        delta = s_acc - d_acc
+        return f"{split} {s_acc:.3f}/{d_acc:.3f} (Δ {delta:+.3f})"
+
+    # One-line summary (corner-of-eye)
+    line = " ".join([
+        f"step={step}",
+        pair("iid"),
+        pair("ood"),
+        pair("ood_long"),
+        pair("braid"),
+        pair("pert"),
+    ])
+
     console.rule(f"[bold]Step {step}[/bold]")
     console.print(line)
 
@@ -65,11 +74,13 @@ def print_metrics_pretty(metrics: dict) -> None:
             _fmt(metrics.get(f"{split}/disagree_correct_mean"), 4),
             _fmt(metrics.get(f"{split}/disagree_incorrect_mean"), 4),
         )
+
     console.print(table)
     console.print(
         f"train loss: S={_fmt(metrics.get('loss_s_train'),4)}  D={_fmt(metrics.get('loss_d_train'),4)}   "
         f"cuda_peak={metrics.get('cuda_peak_h','?')} reserved={metrics.get('cuda_reserved_h','?')}"
     )
+
 
 def now_run_id(tag: str) -> str:
     return time.strftime("%Y%m%d-%H%M%S") + f"_{tag}"
