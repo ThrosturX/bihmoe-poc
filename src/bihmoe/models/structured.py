@@ -166,6 +166,7 @@ class StructuredBiHMoE(nn.Module):
         key_padding_mask = (input_ids == self.pad_id)  # (B,T) bool, True => ignore
 
         x = self.tok(input_ids)
+        lb_total = None
 
         # Shared stem (if enabled)
         for b in self.stem:
@@ -213,6 +214,13 @@ class StructuredBiHMoE(nn.Module):
                 xr = self.right[i](xr, key_padding_mask=key_padding_mask, ffn_kwargs={"warmup_expert": warmup_expert})
             else:
                 xr = self.right[i](xr, key_padding_mask=key_padding_mask)
+
+            # Accumulate MoE load-balance loss (only meaningful when router is active)
+            for block in (self.left[i], self.right[i]):
+                ffn = getattr(block, "ffn", None)
+                lb = getattr(ffn, "last_lb_loss", None)
+                if lb is not None:
+                    lb_total = lb if lb_total is None else (lb_total + lb)
 
             # Reconcile periodically
             if ((i + 1) % self.reconcile_every) == 0:
@@ -267,5 +275,6 @@ class StructuredBiHMoE(nn.Module):
             "warmup_active": bool(warmup_active),
             "gate_L_mean": gate_L_mean,
             "gate_R_mean": gate_R_mean,
+            "lb_loss": (lb_total if lb_total is not None else torch.zeros((), device=input_ids.device)),
         }
         return logits, aux

@@ -97,7 +97,7 @@ def amp_setup(device: torch.device, mode: str):
         except Exception:
             mode = "fp16"
     if mode == "fp16":
-        return (True, torch.float16, torch.cuda.amp.GradScaler(enabled=True))
+        return (True, torch.float16, torch.amp.GradScaler('cuda', enabled=True))
     if mode == "bf16":
         return (True, torch.bfloat16, torch.cuda.amp.GradScaler(enabled=False))
     return (False, None, None)
@@ -477,7 +477,12 @@ def main():
             if torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats()
 
-            metrics = {"step": step, "loss_s_train": float(loss_s.item()), "loss_d_train": float(loss_d.item()), "lb_loss": float(aux_s.get('lb_loss', 0.0).detach().float().item()), "lb_weight": float(lb_weight)}
+            lbv = aux_s.get("lb_loss", 0.0)
+            if hasattr(lbv, "detach"):
+                lbv = float(lbv.detach().float().item())
+            else:
+                lbv = float(lbv)
+            metrics = {"step": step, "loss_s_train": float(loss_s.item()), "loss_d_train": float(loss_d.item()), "lb_loss": lbv, "lb_weight": float(lb_weight)}
             for split in ["iid","ood","ood_long","braid","pert"]:
                 metrics.update(eval_split(model_s, model_d, device, use_amp, amp_dtype, split, eval_sets[split], cfg, encode_obj))
 
