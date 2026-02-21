@@ -380,6 +380,8 @@ def main():
         mid_count=int(cfg.get('task', {}).get('mid_count', 0)),
         val_start=int(cfg.get('task', {}).get('val_start', -1)),
         val_count=int(cfg.get('task', {}).get('val_count', 0)),
+        output_gate=bool(cfg.get('structured', {}).get('output_gate', True)),
+        output_tau=float(cfg.get('structured', {}).get('output_tau', 1.0)),
 
     ).to(device)
 
