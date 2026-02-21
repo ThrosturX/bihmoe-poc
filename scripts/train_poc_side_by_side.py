@@ -422,64 +422,76 @@ def main():
     def make_train_batch(step: int):
         rng = random.Random((seed * 1_000_000) + step)
 
-        # --- Schedule-2 curriculum with optional ramp (single run, no restarts) ---
         cur = cfg.get("train", {}).get("curriculum", None)
 
-        # Defaults from flat knobs
+        # Base knobs (fallback if no curriculum)
         mix_long = float(cfg["train"].get("mix_long_prob", 0.0))
         mix_pert = float(cfg["train"].get("mix_pert_prob", 0.0))
+        mix_braid = float(cfg["train"].get("mix_braid_prob", 0.0))
 
-        # Default difficulty knobs from splits
         long_pairs_min = int(scfg.get("long_pairs_min", scfg["ood_pairs_min"]))
         long_pairs_max = int(scfg.get("long_pairs_max", scfg["ood_pairs_max"]))
         long_gap_max   = int(scfg.get("long_gap_max", max(12, int(scfg.get("pert_gap_max", 6))*2)))
         pert_gap_max   = int(scfg.get("pert_gap_max", 6))
+        braid_gap_max  = int(scfg.get("braid_gap_max", 0))
 
-        def lerp(a, b, t):
-            return a + (b - a) * t
+        def lerp(a, b, t): return a + (b - a) * t
 
         if isinstance(cur, dict):
             p1 = int(cur.get("phase1_steps", 2000))
             ramp = int(cur.get("ramp_steps", 0))
 
-            # Phase-1 targets
+            # Phase 1
             mix_long1 = float(cur.get("mix_long1", mix_long))
             mix_pert1 = float(cur.get("mix_pert1", mix_pert))
+            mix_braid1 = float(cur.get("mix_braid1", mix_braid))
 
-            # Phase-2 targets
+            # Phase 2
             mix_long2 = float(cur.get("mix_long2", mix_long))
             mix_pert2 = float(cur.get("mix_pert2", mix_pert))
+            mix_braid2 = float(cur.get("mix_braid2", mix_braid))
 
-            # Optional harder phase-2 distribution
             long_pairs_min2 = int(cur.get("long_pairs_min2", long_pairs_min))
             long_pairs_max2 = int(cur.get("long_pairs_max2", long_pairs_max))
             long_gap_max2   = int(cur.get("long_gap_max2", long_gap_max))
             pert_gap_max2   = int(cur.get("pert_gap_max2", pert_gap_max))
+            braid_gap_max2  = int(cur.get("braid_gap_max2", braid_gap_max))
 
-            if step <= p1 or ramp <= 0:
+            if ramp <= 0:
                 if step <= p1:
-                    mix_long, mix_pert = mix_long1, mix_pert1
+                    mix_long, mix_pert, mix_braid = mix_long1, mix_pert1, mix_braid1
                 else:
-                    mix_long, mix_pert = mix_long2, mix_pert2
+                    mix_long, mix_pert, mix_braid = mix_long2, mix_pert2, mix_braid2
                     long_pairs_min, long_pairs_max = long_pairs_min2, long_pairs_max2
-                    long_gap_max, pert_gap_max = long_gap_max2, pert_gap_max2
+                    long_gap_max, pert_gap_max, braid_gap_max = long_gap_max2, pert_gap_max2, braid_gap_max2
             else:
-                # ramp from phase1 -> phase2 over [p1+1 .. p1+ramp]
-                t = min(1.0, max(0.0, (step - p1) / float(ramp)))
-                mix_long = float(lerp(mix_long1, mix_long2, t))
-                mix_pert = float(lerp(mix_pert1, mix_pert2, t))
+                if step <= p1:
+                    t = 0.0
+                elif step >= p1 + ramp:
+                    t = 1.0
+                else:
+                    t = (step - p1) / float(ramp)
+
+                mix_long  = float(lerp(mix_long1,  mix_long2,  t))
+                mix_pert  = float(lerp(mix_pert1,  mix_pert2,  t))
+                mix_braid = float(lerp(mix_braid1, mix_braid2, t))
+
                 long_pairs_min = int(round(lerp(long_pairs_min, long_pairs_min2, t)))
                 long_pairs_max = int(round(lerp(long_pairs_max, long_pairs_max2, t)))
-                long_gap_max   = int(round(lerp(long_gap_max, long_gap_max2, t)))
-                pert_gap_max   = int(round(lerp(pert_gap_max, pert_gap_max2, t)))
+                long_gap_max   = int(round(lerp(long_gap_max,   long_gap_max2,   t)))
+                pert_gap_max   = int(round(lerp(pert_gap_max,   pert_gap_max2,   t)))
+                braid_gap_max  = int(round(lerp(braid_gap_max,  braid_gap_max2,  t)))
 
-        # Keep probabilities sane
-        mix_long = max(0.0, float(mix_long))
-        mix_pert = max(0.0, float(mix_pert))
-        total = mix_long + mix_pert
+        # Normalize so total hard prob <= 0.95
+        mix_long = max(0.0, mix_long)
+        mix_pert = max(0.0, mix_pert)
+        mix_braid = max(0.0, mix_braid)
+        total = mix_long + mix_pert + mix_braid
         if total > 0.95:
-            mix_long = mix_long / total * 0.95
-            mix_pert = mix_pert / total * 0.95
+            scale = 0.95 / total
+            mix_long *= scale
+            mix_pert *= scale
+            mix_braid *= scale
 
         recs, tgts = [], []
         for _ in range(batch):
@@ -495,6 +507,10 @@ def main():
                 npairs = rng.randint(train_min, train_max)
                 fmt = "perturb_gap"
                 gap = pert_gap_max
+            elif r < (mix_long + mix_pert + mix_braid):
+                npairs = rng.randint(train_min, train_max)
+                fmt = "braid"
+                gap = braid_gap_max
             else:
                 npairs = rng.randint(train_min, train_max)
                 fmt = "train"
