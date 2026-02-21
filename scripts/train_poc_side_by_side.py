@@ -397,6 +397,8 @@ def main():
 
     scfg = cfg["splits"]
     train_min = int(scfg["train_pairs_min"])
+    mix_pert_prob = float(cfg['train'].get('mix_pert_prob', 0.0))
+    mix_long_prob = float(cfg['train'].get('mix_long_prob', 0.0))
     train_max = int(scfg["train_pairs_max"])
 
     batch = int(cfg["train"]["batch_size"])
