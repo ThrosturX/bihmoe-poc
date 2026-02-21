@@ -421,17 +421,71 @@ def main():
 
     def make_train_batch(step: int):
         rng = random.Random((seed * 1_000_000) + step)
+
+        # --- Schedule-2 curriculum (optional) ---
+        cur = cfg.get("train", {}).get("curriculum", None)
+        mix_long = mix_long_prob
+        mix_pert = mix_pert_prob
+
+        # default difficulty knobs from splits
+        long_pairs_min = int(scfg.get("long_pairs_min", scfg["ood_pairs_min"]))
+        long_pairs_max = int(scfg.get("long_pairs_max", scfg["ood_pairs_max"]))
+        long_gap_max   = int(scfg.get("long_gap_max", max(12, int(scfg.get("pert_gap_max", 6))*2)))
+        pert_gap_max   = int(scfg.get("pert_gap_max", 6))
+
+        if isinstance(cur, dict):
+            p1 = int(cur.get("phase1_steps", 2000))
+            if step <= p1:
+                mix_long = float(cur.get("mix_long1", mix_long))
+                mix_pert = float(cur.get("mix_pert1", mix_pert))
+            else:
+                mix_long = float(cur.get("mix_long2", mix_long))
+                mix_pert = float(cur.get("mix_pert2", mix_pert))
+                # optional: harden the "long" distribution in phase 2
+                long_pairs_min = int(cur.get("long_pairs_min2", long_pairs_min))
+                long_pairs_max = int(cur.get("long_pairs_max2", long_pairs_max))
+                long_gap_max   = int(cur.get("long_gap_max2", long_gap_max))
+                pert_gap_max   = int(cur.get("pert_gap_max2", pert_gap_max))
+
+        # Keep probabilities sane
+        if mix_long < 0: mix_long = 0.0
+        if mix_pert < 0: mix_pert = 0.0
+        total = mix_long + mix_pert
+        if total > 0.95:
+            # avoid degenerate "always hard" sampling
+            mix_long = mix_long / total * 0.95
+            mix_pert = mix_pert / total * 0.95
+
         recs, tgts = [], []
         for _ in range(batch):
-            npairs = rng.randint(train_min, train_max)
-            if task_name == "twohop_bind":
-                rec = mk(rng, npairs, key_ids, mid_ids, val_ids, fmt="train", gap_max=0)
+            r = rng.random()
+            fmt = "train"
+            gap = 0
+
+            if r < mix_long:
+                npairs = rng.randint(long_pairs_min, long_pairs_max)
+                fmt = "perturb_gap"
+                gap = long_gap_max
+            elif r < (mix_long + mix_pert):
+                npairs = rng.randint(train_min, train_max)
+                fmt = "perturb_gap"
+                gap = pert_gap_max
             else:
-                rec = mk(rng, npairs, key_ids, val_ids, fmt="train", gap_max=0)
+                npairs = rng.randint(train_min, train_max)
+                fmt = "train"
+                gap = 0
+
+            if task_name == "twohop_bind":
+                rec = mk(rng, npairs, key_ids, mid_ids, val_ids, fmt=fmt, gap_max=gap)
+            else:
+                rec = mk(rng, npairs, key_ids, val_ids, fmt=fmt, gap_max=gap)
+
             ids, tgt = enc(rec, vocab, noise_vocab=noise_vocab, max_len=max_len)
             recs.append(ids)
             tgts.append(tgt)
         return recs, tgts
+
+
 
     for step in range(1, steps + 1):
         recs, tgts = make_train_batch(step)
