@@ -51,6 +51,7 @@ def print_metrics_pretty(metrics: dict) -> None:
     ])
 
     console.rule(f"[bold]Step {step}[/bold]")
+    print("KEYLINE " + line)
     console.print(line)
 
     table = Table(show_header=True, header_style="bold")
