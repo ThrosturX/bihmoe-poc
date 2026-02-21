@@ -2,7 +2,6 @@ run:
   tag: twohop_poc
   out_root: /store/speedy/dualbrain/out/bihmoe-poc
   seed: 123
-
 task:
   name: twohop_bind
   vocab_size: 2048
@@ -13,12 +12,11 @@ task:
   mid_count: 128
   val_start: 256
   val_count: 128
-
 train:
   steps: 2000
   batch_size: 32
   seq_max_len: 256
-  lr: 5.0e-5
+  lr: 5.0e-05
   eval_every: 200
   eval_batch_size: 64
   eval_size_iid: 256
@@ -27,26 +25,22 @@ train:
   eval_size_braid: 256
   eval_size_pert: 256
   grad_clip: 1.0
-
 splits:
   train_pairs_min: 2
   train_pairs_max: 6
   ood_pairs_min: 7
   ood_pairs_max: 12
-  # Longer + noisier:
   long_pairs_min: 10
   long_pairs_max: 16
   pert_gap_max: 6
   long_gap_max: 16
   braid_gap_max: 2
-
 model_common:
   d_model: 384
   n_heads: 6
   dtype: fp16
-
 structured:
-  stem_layers: 1
+  stem_layers: 0
   hemi_layers: 4
   experts: 8
   topk: 1
@@ -54,7 +48,12 @@ structured:
   workspace: 4
   reconcile_every: 2
   dff_dense: 1536
-
+  left_local_window: 32
+  right_noise_std: 0.05
+  callosum_competitive: true
+  callosum_tau: 0.7
+  chiasm_enabled: true
+  moe_warmup_steps: 500
 dense:
   auto_from_struct: true
   round_multiple: 256

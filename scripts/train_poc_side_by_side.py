@@ -368,6 +368,19 @@ def main():
         pad_id=0,
         fuse="mean",
         moe_warmup_steps=int(cfg.get('structured', {}).get('moe_warmup_steps', 0)),
+        left_local_window=int(cfg.get('structured', {}).get('left_local_window', 0)),
+        right_noise_std=float(cfg.get('structured', {}).get('right_noise_std', 0.0)),
+        callosum_competitive=bool(cfg.get('structured', {}).get('callosum_competitive', True)),
+        callosum_tau=float(cfg.get('structured', {}).get('callosum_tau', 1.0)),
+        chiasm_enabled=bool(cfg.get('structured', {}).get('chiasm_enabled', False)),
+        noise_vocab=int(cfg.get('task', {}).get('noise_vocab', 16)),
+        key_start=int(cfg.get('task', {}).get('key_start', -1)),
+        key_count=int(cfg.get('task', {}).get('key_count', 0)),
+        mid_start=int(cfg.get('task', {}).get('mid_start', -1)),
+        mid_count=int(cfg.get('task', {}).get('mid_count', 0)),
+        val_start=int(cfg.get('task', {}).get('val_start', -1)),
+        val_count=int(cfg.get('task', {}).get('val_count', 0)),
+
     ).to(device)
 
     opt_d = torch.optim.AdamW(model_d.parameters(), lr=float(cfg["train"]["lr"]))

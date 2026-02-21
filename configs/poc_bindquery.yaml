@@ -38,7 +38,7 @@ model_common:
   n_heads: 6
   dtype: fp16
 structured:
-  stem_layers: 1
+  stem_layers: 0
   hemi_layers: 4
   experts: 8
   topk: 1
@@ -46,6 +46,12 @@ structured:
   workspace: 4
   reconcile_every: 2
   dff_dense: 1536
+  left_local_window: 32
+  right_noise_std: 0.05
+  callosum_competitive: true
+  callosum_tau: 0.7
+  chiasm_enabled: true
+  moe_warmup_steps: 500
 dense:
   auto_from_struct: true
   round_multiple: 256

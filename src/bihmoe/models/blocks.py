@@ -22,8 +22,8 @@ class MoEFFN(nn.Module):
     Token-wise top-k routing into E FFN experts.
 
     Warmup mode:
-      - If warmup_expert is not None: ignore the learned router and route ALL tokens to that expert.
-      - Use round-robin warmup_expert = global_step % n_experts to train all experts deterministically.
+      - If warmup_expert is not None: route ALL tokens to that expert (ignores learned router).
+      - Use round-robin warmup_expert = global_step to touch experts deterministically.
     """
     def __init__(
         self,
@@ -35,7 +35,7 @@ class MoEFFN(nn.Module):
         council_mlp: bool = True,
     ):
         super().__init__()
-        assert top_k >= 1 and top_k <= n_experts
+        assert 1 <= top_k <= n_experts
         self.d_model = d_model
         self.d_ff_expert = d_ff_expert
         self.n_experts = n_experts
@@ -56,20 +56,15 @@ class MoEFFN(nn.Module):
         self.last_lb_loss = None
 
     def forward(self, x: torch.Tensor, warmup_expert: int | None = None) -> torch.Tensor:
-        """
-        x: (B, T, D)
-        warmup_expert: if set, routes all tokens to that expert (no learned routing).
-        """
         B, T, D = x.shape
         BT = B * T
         x_flat = x.reshape(BT, D)
 
-        # Warmup: deterministic expert selection, no router usage.
+        # Warmup: deterministic, no router
         if warmup_expert is not None:
             e = int(warmup_expert) % self.n_experts
             y_flat = self.experts[e](x_flat)
             y = y_flat.reshape(B, T, D)
-            # Stats: all mass on one expert; lb loss disabled in warmup
             counts = torch.zeros((self.n_experts,), device=x.device, dtype=torch.float32)
             counts[e] = 1.0
             self.last_counts = counts
@@ -77,14 +72,14 @@ class MoEFFN(nn.Module):
             self.last_lb_loss = torch.zeros((), device=x.device)
             return y + self.council(y)
 
-        # Normal learned routing
-        logits = self.router(x_flat)                  # (BT, E)
-        probs = torch.softmax(logits.float(), dim=-1) # (BT, E) in fp32 for stability
+        # Learned routing
+        logits = self.router(x_flat)                  # (BT,E)
+        probs = torch.softmax(logits.float(), dim=-1) # fp32 for stability
 
-        topv, topi = torch.topk(logits, k=self.top_k, dim=-1)        # (BT, k)
-        w = torch.softmax(topv.float(), dim=-1).to(x.dtype)          # (BT, k)
+        topv, topi = torch.topk(logits, k=self.top_k, dim=-1)        # (BT,k)
+        w = torch.softmax(topv.float(), dim=-1).to(x.dtype)          # (BT,k)
 
-        # Switch-style-ish load balance stats (top-1 assignment)
+        # Load-balance stats (top-1 assignment)
         assign = topi[:, 0]
         ones = torch.ones((BT,), device=x.device, dtype=torch.float32)
         counts = torch.zeros((self.n_experts,), device=x.device, dtype=torch.float32)
@@ -121,9 +116,15 @@ class TransformerBlock(nn.Module):
         self.ffn = ffn
         self.drop = nn.Dropout(dropout)
 
-    def forward(self, x: torch.Tensor, ffn_kwargs: dict | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        key_padding_mask: torch.Tensor | None = None,
+        ffn_kwargs: dict | None = None,
+    ) -> torch.Tensor:
         h = self.ln1(x)
-        a, _ = self.attn(h, h, h, need_weights=False)
+        a, _ = self.attn(h, h, h, need_weights=False, attn_mask=attn_mask, key_padding_mask=key_padding_mask)
         x = x + self.drop(a)
 
         h = self.ln2(x)
