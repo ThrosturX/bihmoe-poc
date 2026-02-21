@@ -388,6 +388,7 @@ def main():
     steps = int(cfg["train"]["steps"])
     eval_every = int(cfg["train"]["eval_every"])
     grad_clip = float(cfg["train"].get("grad_clip", 1.0))
+    lb_weight = float(cfg["train"].get("lb_weight", 0.0))
 
     metrics_path = os.path.join(out_dir, "metrics.jsonl")
 
@@ -421,8 +422,9 @@ def main():
         # Structured step
         opt_s.zero_grad(set_to_none=True)
         with autocast_ctx:
-            logits_s = model_s(inp)
-            loss_s = F.cross_entropy(logits_s.float(), tgt)
+            logits_s, aux_s = model_s(inp, return_aux=True)
+            loss_s_main = F.cross_entropy(logits_s.float(), tgt)
+            loss_s = loss_s_main + (lb_weight * aux_s.get('lb_loss', 0.0))
         if not torch.isfinite(loss_s):
             console.print(f"NON-FINITE loss_s at step {step} = {float(loss_s)}")
             break
@@ -461,7 +463,7 @@ def main():
             if torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats()
 
-            metrics = {"step": step, "loss_s_train": float(loss_s.item()), "loss_d_train": float(loss_d.item())}
+            metrics = {"step": step, "loss_s_train": float(loss_s.item()), "loss_d_train": float(loss_d.item()), "lb_loss": float(aux_s.get('lb_loss', 0.0).detach().float().item()), "lb_weight": float(lb_weight)}
             for split in ["iid","ood","ood_long","braid","pert"]:
                 metrics.update(eval_split(model_s, model_d, device, use_amp, amp_dtype, split, eval_sets[split], cfg, encode_obj))
 
