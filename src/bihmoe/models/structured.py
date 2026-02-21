@@ -50,6 +50,8 @@ class StructuredBiHMoE(nn.Module):
         chiasm_alpha_val: float = 0.1,     # fraction to LEFT for VAL
         chiasm_alpha_query: float = 0.1,   # fraction to LEFT for QUERY (i.e., mostly RIGHT)
         chiasm_alpha_other: float = 0.5,
+        output_gate: bool = True,
+        output_tau: float = 1.0,
     ):
         super().__init__()
         self.vocab_size = vocab_size
@@ -77,6 +79,8 @@ class StructuredBiHMoE(nn.Module):
         self.chiasm_alpha_val = float(chiasm_alpha_val)
         self.chiasm_alpha_query = float(chiasm_alpha_query)
         self.chiasm_alpha_other = float(chiasm_alpha_other)
+        self.output_gate = bool(output_gate)
+        self.output_tau = float(output_tau)
 
         self.tok = nn.Embedding(vocab_size, d_model)
 
@@ -245,7 +249,22 @@ class StructuredBiHMoE(nn.Module):
         logits_l_last = self.head(y_l_last)
         logits_r_last = self.head(y_r_last)
 
-        logits = (logits_merge + logits_l_last + logits_r_last) / 3.0 if self.fuse == "mean" else logits_merge
+        # Decision-level fusion
+        if self.output_gate:
+            # confidence = max softmax prob (computed in fp32)
+            pL = torch.softmax(logits_l_last.float(), dim=-1)
+            pR = torch.softmax(logits_r_last.float(), dim=-1)
+            cL = pL.max(dim=-1).values  # (B,)
+            cR = pR.max(dim=-1).values  # (B,)
+            scores = torch.stack([cL, cR], dim=-1)  # (B,2)
+            w = torch.softmax(scores / max(1e-6, self.output_tau), dim=-1)  # (B,2)
+            wL = w[:, 0].to(logits_l_last.dtype).unsqueeze(-1)
+            wR = w[:, 1].to(logits_r_last.dtype).unsqueeze(-1)
+            logits_hemi = (wL * logits_l_last) + (wR * logits_r_last)
+            logits = 0.5 * logits_merge + 0.5 * logits_hemi
+        else:
+            logits = (logits_merge + logits_l_last + logits_r_last) / 3.0 if self.fuse == "mean" else logits_merge
+
 
         if not return_aux:
             return logits
@@ -261,5 +280,7 @@ class StructuredBiHMoE(nn.Module):
             "warmup_active": bool(warmup_active),
             "gate_L_mean": gate_L_mean,
             "gate_R_mean": gate_R_mean,
+            "out_wL_mean": (float(w[:,0].mean().item()) if ('w' in locals()) else None),
+            "out_wR_mean": (float(w[:,1].mean().item()) if ('w' in locals()) else None),
         }
         return logits, aux
