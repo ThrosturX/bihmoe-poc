@@ -41,6 +41,7 @@ class StructuredBiHMoE(nn.Module):
 
         # optic chiasm (type + soft split)
         chiasm_enabled: bool = False,
+        chiasm_mode: str = "bias",  # "bias" or "split"
         noise_vocab: int = 16,
         key_start: int = -1, key_count: int = 0,
         mid_start: int = -1, mid_count: int = 0,
@@ -69,6 +70,7 @@ class StructuredBiHMoE(nn.Module):
         self.callosum_tau = float(callosum_tau)
 
         self.chiasm_enabled = bool(chiasm_enabled)
+        self.chiasm_mode = str(chiasm_mode)
         self.noise_vocab = int(noise_vocab)
         self.key_start, self.key_count = int(key_start), int(key_count)
         self.mid_start, self.mid_count = int(mid_start), int(mid_count)
@@ -177,20 +179,25 @@ class StructuredBiHMoE(nn.Module):
         for b in self.stem:
             x = b(x, key_padding_mask=key_padding_mask)
 
-        # Optic chiasm split
+        # Optic chiasm (bias or split)
         if self.chiasm_enabled:
             tid = self._type_ids(input_ids)
-            alpha = torch.full((B, T, 1), self.chiasm_alpha_other, device=input_ids.device, dtype=x.dtype)
-
-            alpha = torch.where((tid == 3).unsqueeze(-1), torch.tensor(self.chiasm_alpha_key, device=input_ids.device, dtype=x.dtype), alpha)
-            alpha = torch.where((tid == 4).unsqueeze(-1), torch.tensor(self.chiasm_alpha_mid, device=input_ids.device, dtype=x.dtype), alpha)
-            alpha = torch.where((tid == 5).unsqueeze(-1), torch.tensor(self.chiasm_alpha_val, device=input_ids.device, dtype=x.dtype), alpha)
-            alpha = torch.where((tid == 6).unsqueeze(-1), torch.tensor(self.chiasm_alpha_query, device=input_ids.device, dtype=x.dtype), alpha)
-
-            xl = x * alpha + self.type_L(tid)
-            xr = x * (1.0 - alpha) + self.type_R(tid)
+            if self.chiasm_mode == "bias":
+                # Both hemispheres see the full token embedding; type embeddings bias specialization.
+                xl = x + self.type_L(tid)
+                xr = x + self.type_R(tid)
+            else:
+                # Soft split (legacy): attenuates content; can starve the global branch on long/noisy tasks.
+                alpha = torch.full((B, T, 1), self.chiasm_alpha_other, device=input_ids.device, dtype=x.dtype)
+                alpha = torch.where((tid == 3).unsqueeze(-1), torch.tensor(self.chiasm_alpha_key, device=input_ids.device, dtype=x.dtype), alpha)
+                alpha = torch.where((tid == 4).unsqueeze(-1), torch.tensor(self.chiasm_alpha_mid, device=input_ids.device, dtype=x.dtype), alpha)
+                alpha = torch.where((tid == 5).unsqueeze(-1), torch.tensor(self.chiasm_alpha_val, device=input_ids.device, dtype=x.dtype), alpha)
+                alpha = torch.where((tid == 6).unsqueeze(-1), torch.tensor(self.chiasm_alpha_query, device=input_ids.device, dtype=x.dtype), alpha)
+                xl = x * alpha + self.type_L(tid)
+                xr = x * (1.0 - alpha) + self.type_R(tid)
         else:
             xl, xr = x, x
+
 
         if self.training and self.right_noise_std > 0.0:
             xr = xr + (self.right_noise_std * torch.randn_like(xr))
