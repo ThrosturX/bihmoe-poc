@@ -158,7 +158,7 @@ def eval_split(
         tgt = torch.tensor(batch_tgt, device=device, dtype=torch.long)
 
         with autocast_ctx:
-            logits_s, aux = model_s(inp, return_aux=True)
+            logits_s, aux = model_s(inp, return_aux=True, global_step=10**9)
             logits_d = model_d(inp)
 
         loss_s = F.cross_entropy(logits_s.float(), tgt, reduction="sum")
@@ -367,6 +367,7 @@ def main():
         dropout=0.0,
         pad_id=0,
         fuse="mean",
+        moe_warmup_steps=int(cfg.get('structured', {}).get('moe_warmup_steps', 0)),
     ).to(device)
 
     opt_d = torch.optim.AdamW(model_d.parameters(), lr=float(cfg["train"]["lr"]))
@@ -422,7 +423,7 @@ def main():
         # Structured step
         opt_s.zero_grad(set_to_none=True)
         with autocast_ctx:
-            logits_s, aux_s = model_s(inp, return_aux=True)
+            logits_s, aux_s = model_s(inp, return_aux=True, global_step=step)
             loss_s_main = F.cross_entropy(logits_s.float(), tgt)
             loss_s = loss_s_main + (lb_weight * aux_s.get('lb_loss', 0.0))
         if not torch.isfinite(loss_s):

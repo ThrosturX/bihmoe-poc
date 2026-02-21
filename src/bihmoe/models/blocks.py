@@ -21,10 +21,9 @@ class MoEFFN(nn.Module):
     """
     Token-wise top-k routing into E FFN experts.
 
-    Adds Switch-style-ish load-balance stats:
-      - last_counts: fraction of tokens routed to each expert (top-1 assignment)
-      - last_prob_mean: mean router probability per expert
-      - last_lb_loss: scalar encouraging balanced routing
+    Warmup mode:
+      - If warmup_expert is not None: ignore the learned router and route ALL tokens to that expert.
+      - Use round-robin warmup_expert = global_step % n_experts to train all experts deterministically.
     """
     def __init__(
         self,
@@ -51,35 +50,47 @@ class MoEFFN(nn.Module):
             nn.Linear(d_model, d_model),
         ) if council_mlp else nn.Identity()
 
-        # Updated each forward pass (tensors remain in graph unless detached by caller)
+        # Stats (optional)
         self.last_counts = None
         self.last_prob_mean = None
         self.last_lb_loss = None
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, warmup_expert: int | None = None) -> torch.Tensor:
         """
         x: (B, T, D)
-        returns: (B, T, D)
+        warmup_expert: if set, routes all tokens to that expert (no learned routing).
         """
         B, T, D = x.shape
         BT = B * T
         x_flat = x.reshape(BT, D)
 
+        # Warmup: deterministic expert selection, no router usage.
+        if warmup_expert is not None:
+            e = int(warmup_expert) % self.n_experts
+            y_flat = self.experts[e](x_flat)
+            y = y_flat.reshape(B, T, D)
+            # Stats: all mass on one expert; lb loss disabled in warmup
+            counts = torch.zeros((self.n_experts,), device=x.device, dtype=torch.float32)
+            counts[e] = 1.0
+            self.last_counts = counts
+            self.last_prob_mean = None
+            self.last_lb_loss = torch.zeros((), device=x.device)
+            return y + self.council(y)
+
+        # Normal learned routing
         logits = self.router(x_flat)                  # (BT, E)
         probs = torch.softmax(logits.float(), dim=-1) # (BT, E) in fp32 for stability
 
-        topv, topi = torch.topk(logits, k=self.top_k, dim=-1)   # (BT, k), (BT, k)
-        w = torch.softmax(topv.float(), dim=-1).to(x.dtype)      # (BT, k)
+        topv, topi = torch.topk(logits, k=self.top_k, dim=-1)        # (BT, k)
+        w = torch.softmax(topv.float(), dim=-1).to(x.dtype)          # (BT, k)
 
-        # Load-balance stats based on top-1 assignment
-        assign = topi[:, 0]  # (BT,)
+        # Switch-style-ish load balance stats (top-1 assignment)
+        assign = topi[:, 0]
         ones = torch.ones((BT,), device=x.device, dtype=torch.float32)
         counts = torch.zeros((self.n_experts,), device=x.device, dtype=torch.float32)
         counts.scatter_add_(0, assign, ones)
-        counts = counts / float(BT)                   # fraction per expert
-        prob_mean = probs.mean(dim=0)                 # mean prob per expert
-
-        # Switch-inspired auxiliary: E * sum(counts * prob_mean)
+        counts = counts / float(BT)
+        prob_mean = probs.mean(dim=0)
         lb_loss = (self.n_experts * torch.sum(counts * prob_mean))
 
         self.last_counts = counts
@@ -88,7 +99,6 @@ class MoEFFN(nn.Module):
 
         y_flat = torch.zeros_like(x_flat)
 
-        # Dispatch top-k
         for j in range(self.top_k):
             idx_e = topi[:, j]
             w_e = w[:, j]
@@ -103,13 +113,7 @@ class MoEFFN(nn.Module):
         return y + self.council(y)
 
 class TransformerBlock(nn.Module):
-    def __init__(
-        self,
-        d_model: int,
-        n_heads: int,
-        ffn: nn.Module,
-        dropout: float = 0.0,
-    ):
+    def __init__(self, d_model: int, n_heads: int, ffn: nn.Module, dropout: float = 0.0):
         super().__init__()
         self.ln1 = nn.LayerNorm(d_model)
         self.ln2 = nn.LayerNorm(d_model)
@@ -117,12 +121,15 @@ class TransformerBlock(nn.Module):
         self.ffn = ffn
         self.drop = nn.Dropout(dropout)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, ffn_kwargs: dict | None = None) -> torch.Tensor:
         h = self.ln1(x)
         a, _ = self.attn(h, h, h, need_weights=False)
         x = x + self.drop(a)
 
         h = self.ln2(x)
-        f = self.ffn(h)
+        if ffn_kwargs:
+            f = self.ffn(h, **ffn_kwargs)
+        else:
+            f = self.ffn(h)
         x = x + self.drop(f)
         return x
