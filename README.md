@@ -1,3 +1,16 @@
+---
+license: apache-2.0
+tags:
+  - research
+  - transformers
+  - mixture-of-experts
+  - pytorch
+  - interpretability
+language:
+  - en
+library_name: pytorch
+---
+
 # dualbrain-bihmoe-poc
 
 Minimal PoC for bilateral hierarchical MoE with reconciliation.
