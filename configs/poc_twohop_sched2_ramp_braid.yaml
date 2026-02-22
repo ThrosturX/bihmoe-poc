@@ -1,0 +1,76 @@
+run:
+  tag: twohop_sched2_ramp_braid_4k
+  out_root: /store/speedy/dualbrain/out/bihmoe-poc
+  seed: 123
+task:
+  name: twohop_bind
+  vocab_size: 2048
+  noise_vocab: 16
+  key_start: 32
+  key_count: 64
+  mid_start: 1024
+  mid_count: 128
+  val_start: 256
+  val_count: 128
+train:
+  steps: 4000
+  batch_size: 32
+  seq_max_len: 256
+  lr: 5.0e-05
+  eval_every: 400
+  eval_batch_size: 64
+  eval_size_iid: 256
+  eval_size_ood: 256
+  eval_size_long: 256
+  eval_size_braid: 256
+  eval_size_pert: 256
+  grad_clip: 1.0
+  curriculum:
+    phase1_steps: 2000
+    ramp_steps: 800
+    mix_long1: 0.25
+    mix_pert1: 0.15
+    mix_braid1: 0.04
+    mix_long2: 0.45
+    mix_pert2: 0.1
+    mix_braid2: 0.1
+    long_pairs_min2: 14
+    long_pairs_max2: 22
+    long_gap_max2: 24
+    pert_gap_max2: 8
+    braid_gap_max2: 2
+splits:
+  train_pairs_min: 2
+  train_pairs_max: 6
+  ood_pairs_min: 7
+  ood_pairs_max: 12
+  long_pairs_min: 10
+  long_pairs_max: 16
+  pert_gap_max: 6
+  long_gap_max: 16
+  braid_gap_max: 2
+model_common:
+  d_model: 384
+  n_heads: 6
+  dtype: fp16
+structured:
+  stem_layers: 0
+  hemi_layers: 4
+  experts: 8
+  topk: 1
+  dff_expert: 1024
+  workspace: 4
+  reconcile_every: 2
+  dff_dense: 1536
+  left_local_window: 32
+  right_noise_std: 0.05
+  callosum_competitive: true
+  callosum_tau: 0.7
+  chiasm_enabled: true
+  moe_warmup_steps: 500
+  chiasm_mode: bias
+  output_gate: false
+dense:
+  auto_from_struct: true
+  round_multiple: 256
+  pool: last
